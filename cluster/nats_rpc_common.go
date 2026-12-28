@@ -172,7 +172,7 @@ func setupNatsConn(connectString string, appDieChan chan bool, lameDuckReplaceme
 			}
 		}),
 		nats.ConnectHandler(func(nc *nats.Conn) {
-			logger.Log.Infof("connected to nats on %s", nc.ConnectedAddr())
+			logger.Log.Infof("NATS connected node=%s address=%s peers=%d", nc.ConnectedServerName(), nc.ConnectedAddr(), len(nc.Servers()))
 			connectedCh <- true
 		}),
 		nats.LameDuckModeHandler(func(nc *nats.Conn) {

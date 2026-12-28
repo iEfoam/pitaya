@@ -1459,17 +1459,17 @@ func TestAgentWriteChSendWriteTimeout(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	mockMetricsReporter.EXPECT().ReportSummary(metrics.ResponseTime, gomock.Any(), gomock.Any()).Times(2)
+	mockMetricsReporter.EXPECT().ReportSummary(metrics.ResponseTime, gomock.Any(), gomock.Any()).Do(func(string, map[string]string, float64) { wg.Done() }).Times(2)
 
 	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{}).Times(5)
 	mockConn.EXPECT().SetWriteDeadline(gomock.Any()).Return(nil).Times(2)
 	mockConn.EXPECT().Write(expectedFirstPacket).Do(func(b []byte) {
 		time.Sleep(writeTimeout * 2)
-		wg.Done()
+
 	}).Return(0, os.ErrDeadlineExceeded)
 
 	mockConn.EXPECT().Write(expectedSecondPacket).Do(func(b []byte) {
-		wg.Done()
+
 	}).Return(0, nil)
 
 	go ag.write()

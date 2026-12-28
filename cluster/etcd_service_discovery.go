@@ -25,6 +25,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,6 +44,13 @@ import (
 )
 
 type etcdServiceDiscovery struct {
+	leaseReady             atomic.Bool
+	keep                   <-chan *clientv3.LeaseKeepAliveResponse
+	cancelKeep             context.CancelFunc
+	lost                   func()
+	releaseBacklog         sync.Map
+	uncertain              sync.Map
+	reconcile              func(int64, map[string]int64)
 	lifecycle              sync.Once
 	ctx                    context.Context
 	cancel                 context.CancelFunc
@@ -136,73 +145,72 @@ func (sd *etcdServiceDiscovery) lease() clientv3.LeaseID {
 	defer sd.leaseMu.RUnlock()
 	return sd.leaseID
 }
+func (sd *etcdServiceDiscovery) SetLeaseLostHandler(f func()) {
+	sd.leaseMu.Lock()
+	sd.lost = f
+	sd.leaseMu.Unlock()
+}
+
+// 禁止新登录，再关闭失去权威归属的连接。不得将旧 UID 覆盖回新网关。
+func (sd *etcdServiceDiscovery) invalidate(id clientv3.LeaseID) bool {
+	sd.leaseMu.Lock()
+	if sd.leaseID != id || !sd.leaseReady.Swap(false) {
+		sd.leaseMu.Unlock()
+		return false
+	}
+	stop, notify := sd.cancelKeep, sd.lost
+	sd.leaseMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if notify != nil {
+		notify()
+	}
+	return true
+}
 func (sd *etcdServiceDiscovery) watchLeaseChan(c <-chan *clientv3.LeaseKeepAliveResponse) {
-	failedGrantLeaseAttempts := 0
+	id := sd.lease()
+	timer := time.NewTimer(sd.heartbeatTTL)
+	defer timer.Stop()
 	for {
 		select {
+		case <-sd.lifetime().Done():
+			return
 		case <-sd.stopChan:
 			return
 		case <-sd.stopLeaseChan:
 			return
-		case leaseKeepAliveResponse, ok := <-c:
-			if !ok {
-				logger.Log.Error("ETCD lease KeepAlive died, retrying in 10 seconds")
-				select {
-				case <-sd.lifetime().Done():
-					return
-				case <-time.After(sd.grantLeaseInterval):
-				}
-			}
-			if leaseKeepAliveResponse != nil {
-				if sd.logHeartbeat {
-					logger.Log.Debugf("sd: etcd lease %x renewed", leaseKeepAliveResponse.ID)
-				}
-				failedGrantLeaseAttempts = 0
+		case resp, ok := <-c:
+			if ok && resp != nil && resp.TTL > 0 {
+				timer.Reset(time.Duration(resp.TTL) * time.Second)
 				continue
 			}
-			logger.Log.Warn("sd: error renewing etcd lease, reconfiguring")
-			for {
-				if sd.lifetime().Err() != nil {
-					return
-				}
-				err := sd.renewLease()
-				if sd.lifetime().Err() != nil {
-					return
-				}
-				if err != nil {
-					failedGrantLeaseAttempts = failedGrantLeaseAttempts + 1
-					if err == constants.ErrEtcdGrantLeaseTimeout {
-						logger.Log.Warn("sd: timed out trying to grant etcd lease")
-						if sd.appDieChan != nil {
-							select {
-							case sd.appDieChan <- true:
-							case <-sd.lifetime().Done():
-							default:
-							}
-						}
-						return
-					}
-					if failedGrantLeaseAttempts >= sd.grantLeaseMaxRetries {
-						logger.Log.Warn("sd: exceeded max attempts to renew etcd lease")
-						if sd.appDieChan != nil {
-							select {
-							case sd.appDieChan <- true:
-							case <-sd.lifetime().Done():
-							default:
-							}
-						}
-						return
-					}
-					logger.Log.Warnf("sd: error granting etcd lease, will retry in %d seconds", uint64(sd.grantLeaseInterval.Seconds()))
-					select {
-					case <-sd.lifetime().Done():
-						return
-					case <-time.After(sd.grantLeaseInterval):
-					}
-					continue
-				}
-				return
+		case <-timer.C:
+		}
+		if sd.lifetime().Err() == nil && sd.invalidate(id) {
+			sd.recoverLease()
+		}
+		return
+	}
+}
+func (sd *etcdServiceDiscovery) recoverLease() {
+	for attempt := 0; sd.lifetime().Err() == nil; attempt++ {
+		err := sd.renewLease()
+		if err == nil || sd.lifetime().Err() != nil {
+			return
+		}
+		logger.Log.Warnf("lease recovery attempt %d: %v", attempt+1, err)
+		if attempt+1 >= sd.grantLeaseMaxRetries {
+			select {
+			case sd.appDieChan <- true:
+			default:
 			}
+			return
+		}
+		select {
+		case <-sd.lifetime().Done():
+			return
+		case <-time.After(sd.grantLeaseInterval):
 		}
 	}
 }
@@ -245,7 +253,14 @@ func (sd *etcdServiceDiscovery) grant(parent context.Context) error {
 	logger.Log.Debugf("sd: got leaseID: %x", l.ID)
 	// this will keep alive forever, when channel c is closed
 	// it means we probably have to rebootstrap the lease
-	c, err := sd.cli.KeepAlive(sd.lifetime(), l.ID)
+	keepCtx, stop := context.WithCancel(sd.lifetime())
+	installed := false
+	defer func() {
+		if !installed {
+			stop()
+		}
+	}()
+	c, err := sd.cli.KeepAlive(keepCtx, l.ID)
 	if err != nil {
 		return err
 	}
@@ -263,8 +278,13 @@ func (sd *etcdServiceDiscovery) grant(parent context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if sd.cancelKeep != nil {
+		sd.cancelKeep()
+	}
+	installed = true
 	sd.leaseID = l.ID
-	sd.workers.start(func() { sd.watchLeaseChan(c) })
+	sd.keep = c
+	sd.cancelKeep = stop
 	return nil
 }
 
@@ -287,7 +307,22 @@ func (sd *etcdServiceDiscovery) register(ctx context.Context, server *Server) er
 	if err := sd.putServer(ctx, server); err != nil {
 		return err
 	}
-	return sd.syncSnapshot(ctx, true)
+	if err := sd.syncSnapshot(ctx, true); err != nil {
+		return err
+	}
+	sd.leaseMu.Lock()
+	defer sd.leaseMu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if sd.lifetime().Err() != nil {
+		return sd.lifetime().Err()
+	}
+	if sd.keep != nil && !sd.leaseReady.Swap(true) {
+		stream := sd.keep
+		sd.workers.start(func() { sd.watchLeaseChan(stream) })
+	}
+	return nil
 }
 
 // AddListener adds a listener to etcd service discovery
@@ -414,7 +449,7 @@ func (sd *etcdServiceDiscovery) InitETCDClient() error {
 	etcdClientLogger, _ := logutil.CreateDefaultZapLogger(logutil.ConvertToZapLevel("error"))
 	config := clientv3.Config{
 		Endpoints:   sd.etcdEndpoints,
-		DialTimeout: sd.etcdDialTimeout,
+		DialTimeout: sd.etcdDialTimeout, DialKeepAliveTime: sd.heartbeatTTL, DialKeepAliveTimeout: sd.etcdDialTimeout, PermitWithoutStream: true,
 		Logger:      etcdClientLogger,
 		DialOptions: []grpc.DialOption{grpc.WithBlock()},
 	}
@@ -452,6 +487,9 @@ func (sd *etcdServiceDiscovery) Init() error {
 		sd.cli.Watcher = namespace.NewWatcher(sd.cli.Watcher, sd.etcdPrefix)
 		sd.cli.Lease = namespace.NewLease(sd.cli.Lease, sd.etcdPrefix)
 	}
+	if sd.ownsClient && len(sd.etcdEndpoints) > 1 {
+		sd.workers.start(sd.watchEndpoints)
+	}
 	sd.watchEtcdChanges()
 
 	if err = sd.bootstrap(); err != nil {
@@ -467,6 +505,8 @@ func (sd *etcdServiceDiscovery) Init() error {
 			case <-sd.lifetime().Done():
 				return
 			case <-syncServersTicker.C:
+				sd.checkOwners()
+				sd.retryReleases()
 				err := sd.SyncServers(false)
 				if err != nil {
 					logger.Log.Errorf("error resyncing servers: %s", err.Error())
@@ -837,6 +877,9 @@ func (sd *etcdServiceDiscovery) IsConnected(ctx context.Context) bool {
 		return false
 	}
 
+	if !sd.LeaseReady() {
+		return false
+	}
 	checkCtx, cancel := context.WithTimeout(ctx, sd.revokeTimeout)
 	defer cancel()
 
@@ -849,12 +892,30 @@ func (sd *etcdServiceDiscovery) ClaimSession(parent context.Context, kind, uid, 
 	ctx, cancel := context.WithTimeout(parent, sd.etcdDialTimeout)
 	defer cancel()
 	lease := sd.lease()
-	if lease == 0 || sd.lifetime().Err() != nil {
+	if !sd.LeaseReady() || lease == 0 {
 		return 0, errors.New("session ownership unavailable")
 	}
-	res, err := sd.cli.Put(ctx, "session-owners/"+kind+"/"+uid, fid, clientv3.WithLease(lease))
+	key := "session-owners/" + kind + "/" + uid
+	// 将未确认写入与后续同网关的绑定区分开。过期请求不得覆盖已经更新的版本。
+	before, err := sd.cli.Get(ctx, key)
 	if err != nil {
 		return 0, err
+	}
+	token := fid + "\x00" + uuid.NewString()
+	res, err := sd.cli.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "<", before.Header.Revision+1)).Then(clientv3.OpPut(key, token, clientv3.WithLease(lease))).Commit()
+	if err != nil {
+		sd.uncertain.Store(token, key)
+		return 0, err
+	}
+	if !res.Succeeded {
+		return 0, errors.New("concurrent session claim")
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !sd.LeaseReady() || sd.lease() != lease {
+		sd.deferRelease("session-owners/"+kind+"/"+uid, res.Header.Revision)
+		return 0, errors.New("session lease changed")
 	}
 	return res.Header.Revision, nil
 }
@@ -865,12 +926,140 @@ func (sd *etcdServiceDiscovery) SessionOwner(kind, uid string) (string, int64, e
 	if err != nil || len(res.Kvs) == 0 {
 		return "", 0, err
 	}
-	return string(res.Kvs[0].Value), res.Kvs[0].ModRevision, nil
+	fid, _, _ := strings.Cut(string(res.Kvs[0].Value), "\x00")
+	return fid, res.Kvs[0].ModRevision, nil
 }
 func (sd *etcdServiceDiscovery) ReleaseSession(kind, uid string, rev int64) error {
 	ctx, cancel := context.WithTimeout(sd.lifetime(), sd.etcdDialTimeout)
 	defer cancel()
 	key := "session-owners/" + kind + "/" + uid
+	if !sd.LeaseReady() {
+		sd.deferRelease(key, rev)
+		return nil
+	}
+	err := sd.releaseRevision(ctx, key, rev)
+	if err != nil {
+		sd.deferRelease(key, rev)
+	}
+	return err
+}
+func (sd *etcdServiceDiscovery) releaseRevision(ctx context.Context, key string, rev int64) error {
 	_, err := sd.cli.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "=", rev)).Then(clientv3.OpDelete(key)).Commit()
 	return err
+}
+
+func (sd *etcdServiceDiscovery) LeaseReady() bool {
+	return sd.leaseReady.Load() && sd.lifetime().Err() == nil
+}
+
+// 使用一个周期的总预算补偿失败删除，版本不相同视为已经被替换。
+func (sd *etcdServiceDiscovery) retryReleases() {
+	if !sd.LeaseReady() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(sd.lifetime(), sd.etcdDialTimeout)
+	defer cancel()
+	sd.uncertain.Range(func(k, v any) bool {
+		key := v.(string)
+		if _, err := sd.cli.Txn(ctx).If(clientv3.Compare(clientv3.Value(key), "=", k.(string))).Then(clientv3.OpDelete(key)).Commit(); err == nil {
+			sd.uncertain.Delete(k)
+		}
+		return ctx.Err() == nil
+	})
+	sd.releaseBacklog.Range(func(k, v any) bool {
+		if sd.releaseRevision(ctx, k.(string), v.(int64)) == nil {
+			sd.releaseBacklog.CompareAndDelete(k, v)
+		}
+		return ctx.Err() == nil
+	})
+}
+
+// TCP 仍连通的暂停成员也可能阻塞保活。并行探测，保留可服务端点并在恢复后重新加入。
+func (sd *etcdServiceDiscovery) watchEndpoints() {
+	period := sd.etcdDialTimeout / 2
+	if period <= 0 {
+		return
+	}
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sd.lifetime().Done():
+			return
+		case <-ticker.C:
+		}
+		ctx, cancel := context.WithTimeout(sd.lifetime(), period)
+		ok := make([]bool, len(sd.etcdEndpoints))
+		var jobs taskGroup
+		for i, ep := range sd.etcdEndpoints {
+			jobs.start(func() {
+				status, err := sd.cli.Status(ctx, ep)
+				ok[i] = err == nil && status != nil && status.Leader != 0
+			})
+		}
+		jobs.Wait()
+		cancel()
+		active := make([]string, 0, len(ok))
+		for i, valid := range ok {
+			if valid {
+				active = append(active, sd.etcdEndpoints[i])
+			}
+		}
+		if len(active) > 0 && !slices.Equal(active, sd.cli.Endpoints()) && sd.lifetime().Err() == nil {
+			sd.cli.SetEndpoints(active...)
+			logger.Log.Warnf("etcd endpoints available %d/%d", len(active), len(ok))
+		}
+	}
+}
+
+// 延迟到达的旧连接清理不能覆盖更高版本。
+func (sd *etcdServiceDiscovery) deferRelease(key string, rev int64) {
+	for {
+		old, ok := sd.releaseBacklog.LoadOrStore(key, rev)
+		if !ok || old.(int64) >= rev || sd.releaseBacklog.CompareAndSwap(key, old, rev) {
+			return
+		}
+	}
+}
+func (sd *etcdServiceDiscovery) SetOwnershipCheck(f func(int64, map[string]int64)) {
+	sd.leaseMu.Lock()
+	defer sd.leaseMu.Unlock()
+	sd.reconcile = f
+}
+
+// 通过线性一致快照兜底广播丢失。分批读取同一版本，失败时不使用不完整的结果。
+func (sd *etcdServiceDiscovery) checkOwners() {
+	sd.leaseMu.RLock()
+	check := sd.reconcile
+	sd.leaseMu.RUnlock()
+	if check == nil || !sd.server.Frontend || !sd.LeaseReady() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(sd.lifetime(), sd.etcdDialTimeout)
+	defer cancel()
+	prefix := "session-owners/" + sd.server.Type + "/"
+	start := prefix
+	owned := make(map[string]int64)
+	var revision int64
+	const page = 512
+	for {
+		r, err := sd.cli.Get(ctx, start, clientv3.WithRange(clientv3.GetPrefixRangeEnd(prefix)), clientv3.WithLimit(page), clientv3.WithRev(revision))
+		if err != nil {
+			return
+		}
+		if revision == 0 {
+			revision = r.Header.Revision
+		}
+		for _, kv := range r.Kvs {
+			fid, _, _ := strings.Cut(string(kv.Value), "\x00")
+			if fid == sd.server.ID {
+				owned[strings.TrimPrefix(string(kv.Key), prefix)] = kv.ModRevision
+			}
+		}
+		if !r.More {
+			break
+		}
+		start = string(r.Kvs[len(r.Kvs)-1].Key) + "\x00"
+	}
+	check(revision, owned)
 }

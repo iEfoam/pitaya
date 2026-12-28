@@ -207,6 +207,7 @@ func (builder *Builder) Build() Pitaya {
 		}
 
 		builder.Router.SetServiceDiscovery(builder.ServiceDiscovery)
+		builder.Router.ConfigureIsolation(builder.Config.Cluster.RPC.Client.Nats.RequestTimeout)
 
 		remoteService = service.NewRemoteService(
 			builder.RPCClient,

@@ -22,7 +22,9 @@ package router
 
 import (
 	"context"
-	"math/rand"
+	"sort"
+	"sync"
+
 	"time"
 
 	"github.com/topfreegames/pitaya/v2/cluster"
@@ -35,6 +37,11 @@ import (
 
 // Router struct
 type Router struct {
+	healthMu         sync.Mutex
+	cooldown         time.Duration
+	isolated         map[string]time.Time
+	sequence         map[string]uint64
+	retry            map[string]bool
 	serviceDiscovery cluster.ServiceDiscovery
 	routesMap        map[string]RoutingFunc
 }
@@ -50,7 +57,7 @@ type RoutingFunc func(
 // New returns the router
 func New() *Router {
 	return &Router{
-		routesMap: make(map[string]RoutingFunc),
+		routesMap: make(map[string]RoutingFunc), isolated: make(map[string]time.Time), sequence: make(map[string]uint64), retry: make(map[string]bool),
 	}
 }
 
@@ -62,14 +69,29 @@ func (r *Router) SetServiceDiscovery(sd cluster.ServiceDiscovery) {
 func (r *Router) defaultRoute(
 	servers map[string]*cluster.Server,
 ) *cluster.Server {
-	srvList := make([]*cluster.Server, 0)
-	s := rand.NewSource(time.Now().Unix())
-	rnd := rand.New(s)
-	for _, v := range servers {
-		srvList = append(srvList, v)
+	ids := make([]string, 0, len(servers))
+	for id := range servers {
+		ids = append(ids, id)
 	}
-	server := srvList[rnd.Intn(len(srvList))]
-	return server
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Strings(ids)
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	kind := servers[ids[0]].Type
+	cursor := r.sequence[kind]
+	now := time.Now()
+	for i := range ids {
+		pos := (cursor + uint64(i)) % uint64(len(ids))
+		id := ids[pos]
+		if now.Before(r.isolated[id]) {
+			continue
+		}
+		r.sequence[kind] = pos + 1
+		return servers[id]
+	}
+	return nil
 }
 
 // Route gets the right server to use in the call
@@ -89,12 +111,18 @@ func (r *Router) Route(
 	}
 	if rpcType == protos.RPCType_User {
 		server := r.defaultRoute(serversOfType)
+		if server == nil {
+			return nil, constants.ErrNoServersAvailableOfType
+		}
 		return server, nil
 	}
 	routeFunc, ok := r.routesMap[svType]
 	if !ok {
 		logger.Log.Debugf("no specific route for svType: %s, using default route", svType)
 		server := r.defaultRoute(serversOfType)
+		if server == nil {
+			return nil, constants.ErrNoServersAvailableOfType
+		}
 		return server, nil
 	}
 	return routeFunc(ctx, route, msg.Data, serversOfType)
@@ -109,4 +137,39 @@ func (r *Router) AddRoute(
 		logger.Log.Warnf("overriding the route to svType %s", serverType)
 	}
 	r.routesMap[serverType] = routingFunction
+}
+
+// ConfigureIsolation 在启动时取自 RPC 请求超时，避免错误节点参与默认分配。
+func (r *Router) ConfigureIsolation(window time.Duration) {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	r.cooldown = window
+}
+func (r *Router) Quarantine(id string) {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	now := time.Now()
+	for k, until := range r.isolated {
+		if !now.Before(until) {
+			delete(r.isolated, k)
+		}
+	}
+	if r.cooldown > 0 {
+		r.isolated[id] = now.Add(r.cooldown)
+	}
+}
+
+// AllowRetry 仅允许明确声明为无状态、幂等的系统请求。自定义房间路由不参与。
+func (r *Router) AllowRetry(full string) {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	r.retry[full] = true
+}
+func (r *Router) CanRetry(rt *route.Route) bool {
+	if rt == nil || r.routesMap[rt.SvType] != nil {
+		return false
+	}
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	return r.retry[rt.String()] && r.cooldown > 0
 }

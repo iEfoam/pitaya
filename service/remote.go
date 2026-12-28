@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nats-io/nats.go"
 	"reflect"
 	"time"
 
@@ -203,6 +204,9 @@ func (r *RemoteService) SessionBindRemote(ctx context.Context, msg *protos.BindM
 func (r *RemoteService) PushToUser(ctx context.Context, push *protos.Push) (*protos.Response, error) {
 	logger.Log.Debugf("sending push to user %s: %v", push.GetUid(), string(push.Data))
 	s := r.sessionPool.GetSessionByUID(push.GetUid())
+	if !r.matchesPush(push, s) {
+		return nil, constants.ErrSessionNotFound
+	}
 	if s != nil {
 		err := s.Push(push.Route, push.Data)
 		if err != nil {
@@ -536,8 +540,22 @@ func (r *RemoteService) remoteCall(
 	}
 
 	res, err := r.rpcClient.Call(ctx, rpcType, route, session, msg, target)
+	// 只有明确没有订阅者才可重新选路。超时可能已经执行，绝不重放。
+	if errors.Is(err, nats.ErrNoResponders) && r.router != nil {
+		r.router.Quarantine(target.ID)
+		if server == nil && rpcType == protos.RPCType_Sys && msg != nil && msg.Type == message.Request && ctx.Err() == nil && r.router.CanRetry(route) {
+			next, pickErr := r.router.Route(ctx, rpcType, svType, route, msg)
+			if pickErr == nil && next != nil && next.ID != target.ID {
+				target = next
+				res, err = r.rpcClient.Call(ctx, rpcType, route, session, msg, target)
+				if errors.Is(err, nats.ErrNoResponders) {
+					r.router.Quarantine(target.ID)
+				}
+			}
+		}
+	}
 	if err != nil {
-		logger.Log.Errorf("error making call to target with id %s, route %s and host %s: %w", target.ID, route.String(), target.Hostname, err)
+		logger.Log.Errorf("error making call to target with id %s, route %s and host %s: %v", target.ID, route.String(), target.Hostname, err)
 		return nil, err
 	}
 	return res, err
@@ -556,4 +574,12 @@ func (r *RemoteService) Docs(getPtrNames bool) (map[string]interface{}, error) {
 		return map[string]interface{}{}, nil
 	}
 	return docgenerator.RemotesDocs(r.server.Type, r.services, getPtrNames)
+}
+
+// 旧连接的延迟推送不能被同 UID 的新连接接收。
+func (r *RemoteService) matchesPush(push *protos.Push, s session.Session) bool {
+	if push.GetFrontendId() == "" && push.GetSessionId() == 0 {
+		return true
+	}
+	return r.server != nil && s != nil && push.GetSessionId() != 0 && r.server.ID == push.GetFrontendId() && s.ID() == push.GetSessionId()
 }
