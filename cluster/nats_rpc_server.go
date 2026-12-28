@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -42,6 +43,10 @@ import (
 
 // NatsRPCServer struct
 type NatsRPCServer struct {
+	transition             sync.Mutex
+	state                  sync.RWMutex
+	stopped                bool
+	workers                taskGroup
 	service                int
 	connString             string
 	connectionTimeout      time.Duration
@@ -153,6 +158,15 @@ func GetBindBroadcastTopic(svType string) string {
 
 // onSessionBind should be called on each session bind
 func (ns *NatsRPCServer) onSessionBind(ctx context.Context, s session.Session) error {
+	ns.state.RLock()
+	defer ns.state.RUnlock()
+	if !ns.server.Frontend {
+		return nil
+	}
+	if ns.stopped || ns.conn == nil {
+		return nats.ErrConnectionClosed
+	}
+
 	if ns.server.Frontend {
 		subu, err := ns.subscribeToUserMessages(s.UID(), ns.server.Type)
 		if err != nil {
@@ -160,6 +174,7 @@ func (ns *NatsRPCServer) onSessionBind(ctx context.Context, s session.Session) e
 		}
 		subk, err := ns.subscribeToUserKickChannel(s.UID(), ns.server.Type)
 		if err != nil {
+			_ = subu.Unsubscribe()
 			return err
 		}
 		s.SetSubscriptions([]*nats.Subscription{subu, subk})
@@ -184,7 +199,10 @@ func (ns *NatsRPCServer) subscribeToUserKickChannel(uid string, svType string) (
 		if err != nil {
 			logger.Log.Error("error unrmarshalling push: ", err.Error())
 		}
-		ns.userKickCh <- kick
+		select {
+		case ns.userKickCh <- kick:
+		case <-ns.stopChan:
+		}
 	})
 	return sub, err
 }
@@ -196,7 +214,10 @@ func (ns *NatsRPCServer) subscribeToUserMessages(uid string, svType string) (*na
 		if err != nil {
 			logger.Log.Error("error unmarshalling push:", err.Error())
 		}
-		ns.userPushCh <- push
+		select {
+		case ns.userPushCh <- push:
+		case <-ns.stopChan:
+		}
 	})
 	if err != nil {
 		return nil, err
@@ -205,18 +226,16 @@ func (ns *NatsRPCServer) subscribeToUserMessages(uid string, svType string) (*na
 }
 
 func (ns *NatsRPCServer) handleMessages() {
-	defer (func() {
-		ns.conn.Drain()
-		close(ns.unhandledReqCh)
-		close(ns.subChan)
-		close(ns.bindingsChan)
-	})()
+	defer close(ns.unhandledReqCh)
 	maxPending := float64(0)
 	for {
 		select {
 		case msg := <-ns.subChan:
 			ns.reportMetrics()
-			dropped, err := ns.sub.Dropped()
+			ns.state.RLock()
+			subscription := ns.sub
+			ns.state.RUnlock()
+			dropped, err := subscription.Dropped()
 			if err != nil {
 				logger.Log.Errorf("error getting number of dropped messages: %s", err.Error())
 			}
@@ -258,7 +277,11 @@ func (ns *NatsRPCServer) handleMessages() {
 				continue
 			}
 			req.Msg.Reply = msg.Reply
-			ns.unhandledReqCh <- req
+			select {
+			case ns.unhandledReqCh <- req:
+			case <-ns.stopChan:
+				return
+			}
 		case <-ns.stopChan:
 			return
 		}
@@ -320,7 +343,9 @@ func (ns *NatsRPCServer) processMessages(threadID int) {
 			}
 		}
 		p, err := ns.marshalResponse(ns.responses[threadID])
+		ns.state.RLock()
 		err = ns.conn.Publish(ns.requests[threadID].GetMsg().GetReply(), p)
+		ns.state.RUnlock()
 		if err != nil {
 			logger.Log.Errorf("error sending message response: %s", err.Error())
 		}
@@ -328,49 +353,86 @@ func (ns *NatsRPCServer) processMessages(threadID int) {
 }
 
 func (ns *NatsRPCServer) processSessionBindings() {
-	for bind := range ns.bindingsChan {
-		b := &protos.BindMsg{}
-		err := proto.Unmarshal(bind.Data, b)
-		if err != nil {
-			logger.Log.Errorf("error processing binding msg: %v", err)
-			continue
+	for {
+		select {
+		case <-ns.stopChan:
+			return
+		case bind, ok := <-ns.bindingsChan:
+			if !ok {
+				return
+			}
+			b := &protos.BindMsg{}
+			err := proto.Unmarshal(bind.Data, b)
+			if err != nil {
+				logger.Log.Errorf("error processing binding msg: %v", err)
+				continue
+			}
+			ns.pitayaServer.SessionBindRemote(context.Background(), b)
 		}
-		ns.pitayaServer.SessionBindRemote(context.Background(), b)
 	}
 }
 
 func (ns *NatsRPCServer) processPushes() {
-	for push := range ns.getUserPushChannel() {
-		logger.Log.Debugf("sending push to user %s: %v", push.GetUid(), string(push.Data))
-		_, err := ns.pitayaServer.PushToUser(context.Background(), push)
-		if err != nil {
-			logger.Log.Errorf("error sending push to user: %v", err)
+	for {
+		select {
+		case <-ns.stopChan:
+			return
+		case push, ok := <-ns.getUserPushChannel():
+			if !ok {
+				return
+			}
+			logger.Log.Debugf("sending push to user %s: %v", push.GetUid(), string(push.Data))
+			_, err := ns.pitayaServer.PushToUser(context.Background(), push)
+			if err != nil {
+				logger.Log.Errorf("error sending push to user: %v", err)
+			}
 		}
 	}
 }
 
 func (ns *NatsRPCServer) processKick() {
-	for kick := range ns.getUserKickChannel() {
-		logger.Log.Debugf("Sending kick to user %s: %v", kick.GetUserId())
-		_, err := ns.pitayaServer.KickUser(context.Background(), kick)
-		if err != nil {
-			logger.Log.Errorf("error sending kick to user: %v", err)
+	for {
+		select {
+		case <-ns.stopChan:
+			return
+		case kick, ok := <-ns.getUserKickChannel():
+			if !ok {
+				return
+			}
+			logger.Log.Debugf("Sending kick to user %s: %v", kick.GetUserId())
+			_, err := ns.pitayaServer.KickUser(context.Background(), kick)
+			if err != nil {
+				logger.Log.Errorf("error sending kick to user: %v", err)
+			}
 		}
 	}
 }
 
 // replaceConnection replaces the NATS connection, draining the old one and re-subscribing
 func (ns *NatsRPCServer) replaceConnection() error {
-	return replaceNatsConnection(
-		ns.conn,
-		ns.sub,
-		func() error { return ns.initConnection(true) },
-		"server",
-	)
+	ns.transition.Lock()
+	defer ns.transition.Unlock()
+	if ns.stopped {
+		return nats.ErrConnectionClosed
+	}
+	old := ns.conn
+	if err := ns.initConnection(true); err != nil {
+		return err
+	}
+	if old != nil {
+		ns.workers.start(func() { _ = drainAndClose(old) })
+	}
+	return nil
 }
 
 // Init inits nats rpc server
 func (ns *NatsRPCServer) Init() error {
+	ns.transition.Lock()
+	defer ns.transition.Unlock()
+	if ns.stopped {
+		return nats.ErrConnectionClosed
+	}
+
 	return ns.initConnection(false)
 }
 
@@ -378,7 +440,7 @@ func (ns *NatsRPCServer) Init() error {
 func (ns *NatsRPCServer) initConnection(isReplacement bool) error {
 	if !isReplacement {
 		// TODO should we have concurrency here? it feels like we should
-		go ns.handleMessages()
+
 		logger.Log.Debugf("connecting to nats (server) with timeout of %s", ns.connectionTimeout)
 	} else {
 		logger.Log.Debugf("re-initializing nats server connection")
@@ -400,41 +462,60 @@ func (ns *NatsRPCServer) initConnection(isReplacement bool) error {
 	if err != nil {
 		return err
 	}
+	// 完成整组订阅后才对读者发布，失败恢复旧状态。
+	ns.state.Lock()
+	old, oldSub := ns.conn, ns.sub
 	ns.conn = conn
-	if ns.sub, err = ns.subscribe(getChannel(ns.server.Type, ns.server.ID)); err != nil {
-		return err
+	ns.sub, err = ns.subscribe(getChannel(ns.server.Type, ns.server.ID))
+	if err == nil {
+		err = ns.subscribeToBindingsChannel()
 	}
-
-	err = ns.subscribeToBindingsChannel()
-	if err != nil {
-		return err
-	}
-
-	// Re-subscribe to all session subscriptions if this is a replacement
-	// The onSessionBind callback is already set up, we just need to trigger it for existing sessions
-	if isReplacement && ns.server.Frontend && ns.sessionPool != nil {
-		ns.sessionPool.ForEachSession(func(s session.Session) {
-			if s.GetIsFrontend() && s.UID() != "" {
-				// Re-use the same subscription logic as onSessionBind
-				if err := ns.onSessionBind(context.Background(), s); err != nil {
-					logger.Log.Errorf("failed to re-subscribe session for user %s: %v", s.UID(), err)
-				}
+	pending := make(map[session.Session][]*nats.Subscription)
+	if err == nil && isReplacement && ns.server.Frontend && ns.sessionPool != nil {
+		ns.sessionPool.ForEachSession(func(sess session.Session) {
+			if err != nil || !sess.GetIsFrontend() {
+				return
+			}
+			uid := sess.UID()
+			if uid == "" {
+				return
+			}
+			var a, b *nats.Subscription
+			a, err = ns.subscribeToUserMessages(uid, ns.server.Type)
+			if err == nil {
+				b, err = ns.subscribeToUserKickChannel(uid, ns.server.Type)
+			}
+			if err == nil {
+				pending[sess] = []*nats.Subscription{a, b}
 			}
 		})
 	}
-
+	if err == nil {
+		err = conn.FlushTimeout(ns.connectionTimeout)
+	}
+	if err != nil {
+		ns.conn, ns.sub = old, oldSub
+		ns.state.Unlock()
+		conn.Close()
+		return err
+	}
+	for sess, subs := range pending {
+		sess.SetSubscriptions(subs)
+	}
+	ns.state.Unlock()
 	if !isReplacement {
+		ns.workers.start(ns.handleMessages)
 		// this handles remote messages
 		for i := 0; i < ns.service; i++ {
-			go ns.processMessages(i)
+			ns.workers.start(func() { ns.processMessages(i) })
 		}
 
 		ns.sessionPool.OnSessionBind(ns.onSessionBind)
 
 		// this should be so fast that we shoudn't need concurrency
-		go ns.processPushes()
-		go ns.processSessionBindings()
-		go ns.processKick()
+		ns.workers.start(ns.processPushes)
+		ns.workers.start(ns.processSessionBindings)
+		ns.workers.start(ns.processKick)
 	}
 
 	if isReplacement {
@@ -452,8 +533,20 @@ func (ns *NatsRPCServer) BeforeShutdown() {}
 
 // Shutdown stops nats rpc server
 func (ns *NatsRPCServer) Shutdown() error {
+	ns.transition.Lock()
+	if ns.stopped {
+		ns.transition.Unlock()
+		return nil
+	}
+	ns.state.Lock()
+	ns.stopped = true
+	c := ns.conn
+	ns.state.Unlock()
+	ns.transition.Unlock()
+	err := drainAndClose(c)
 	close(ns.stopChan)
-	return nil
+	ns.workers.Wait()
+	return err
 }
 
 func (ns *NatsRPCServer) subscribe(topic string) (*nats.Subscription, error) {
@@ -485,5 +578,8 @@ func (ns *NatsRPCServer) reportMetrics() {
 }
 
 func (ns *NatsRPCServer) IsConnected() bool {
+	ns.state.RLock()
+	defer ns.state.RUnlock()
+
 	return ns.conn != nil && ns.conn.IsConnected()
 }

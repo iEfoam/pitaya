@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/topfreegames/pitaya/v2/conn/codec"
 	"github.com/topfreegames/pitaya/v2/constants"
@@ -33,6 +34,8 @@ import (
 
 // TCPAcceptor struct
 type TCPAcceptor struct {
+	stateMu       sync.RWMutex
+	stopped       bool
 	addr          string
 	connChan      chan PlayerConn
 	listener      net.Listener
@@ -102,6 +105,9 @@ func NewTLSAcceptor(addr string, certs ...tls.Certificate) *TCPAcceptor {
 
 // GetAddr returns the addr the acceptor will listen on
 func (a *TCPAcceptor) GetAddr() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+
 	if a.listener != nil {
 		return a.listener.Addr().String()
 	}
@@ -115,8 +121,18 @@ func (a *TCPAcceptor) GetConnChan() chan PlayerConn {
 
 // Stop stops the acceptor
 func (a *TCPAcceptor) Stop() {
+	a.stateMu.Lock()
+	if a.stopped {
+		a.stateMu.Unlock()
+		return
+	}
+	a.stopped = true
 	a.running = false
-	a.listener.Close()
+	ln := a.listener
+	a.stateMu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
+	}
 }
 
 func (a *TCPAcceptor) hasTLSCertificates() bool {
@@ -132,8 +148,15 @@ func (a *TCPAcceptor) ListenAndServe() {
 		listener = a.listenAndServeTLS(listener)
 	}
 
+	a.stateMu.Lock()
+	if a.stopped {
+		a.stateMu.Unlock()
+		listener.Close()
+		return
+	}
 	a.listener = listener
 	a.running = true
+	a.stateMu.Unlock()
 	a.serve()
 }
 
@@ -148,8 +171,15 @@ func (a *TCPAcceptor) ListenAndServeTLS(cert, key string) {
 
 	a.certs = append(a.certs, crt)
 
+	a.stateMu.Lock()
+	if a.stopped {
+		a.stateMu.Unlock()
+		listener.Close()
+		return
+	}
 	a.listener = a.listenAndServeTLS(listener)
 	a.running = true
+	a.stateMu.Unlock()
 	a.serve()
 }
 
@@ -182,7 +212,7 @@ func (a *TCPAcceptor) EnableProxyProtocol() {
 
 func (a *TCPAcceptor) serve() {
 	defer a.Stop()
-	for a.running {
+	for a.IsRunning() {
 		conn, err := a.listener.Accept()
 		if err != nil {
 			logger.Log.Errorf("Failed to accept TCP connection: %s", err.Error())
@@ -197,6 +227,9 @@ func (a *TCPAcceptor) serve() {
 }
 
 func (a *TCPAcceptor) IsRunning() bool {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+
 	return a.running
 }
 

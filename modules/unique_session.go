@@ -22,6 +22,8 @@ package modules
 
 import (
 	"context"
+	"errors"
+	"sync"
 
 	"github.com/topfreegames/pitaya/v2/cluster"
 	"github.com/topfreegames/pitaya/v2/logger"
@@ -29,7 +31,15 @@ import (
 )
 
 // UniqueSession module watches for sessions using the same UID and kicks them
+type ownership interface {
+	ClaimSession(context.Context, string, string, string) (int64, error)
+	SessionOwner(string, string) (string, int64, error)
+	ReleaseSession(string, string, int64) error
+}
 type UniqueSession struct {
+	owners   ownership
+	versions sync.Map
+	joining  sync.Map
 	Base
 	server      *cluster.Server
 	rpcClient   cluster.RPCClient
@@ -45,20 +55,40 @@ func NewUniqueSession(server *cluster.Server, rpcServer cluster.RPCServer, rpcCl
 	}
 }
 
+// UseDiscovery 仅在发现服务支持线性一致的归属查询时启用版本校验。
+func (u *UniqueSession) UseDiscovery(sd cluster.ServiceDiscovery) { u.owners, _ = sd.(ownership) }
+
 // OnUserBind method should be called when a user binds a session in remote servers
 func (u *UniqueSession) OnUserBind(uid, fid string) {
 	if u.server.ID == fid {
 		return
 	}
 	oldSession := u.sessionPool.GetSessionByUID(uid)
+	if pending, ok := u.joining.Load(uid); ok {
+		oldSession = pending.(session.Session)
+	}
 	if oldSession != nil {
-		// TODO: it would be nice to set this correctly
+		if u.owners != nil {
+			v, ok := u.versions.Load(oldSession.ID())
+			if !ok {
+				return
+			}
+			owner, revision, err := u.owners.SessionOwner(u.server.Type, uid)
+			if err != nil || owner != fid || revision <= v.(int64) {
+				return
+			}
+		}
 		oldSession.Kick(context.Background())
 	}
 }
 
 // Init initializes the module
 func (u *UniqueSession) Init() error {
+	if u.owners != nil {
+		u.sessionPool.OnAfterSessionBind(u.claim)
+		return nil
+	}
+
 	u.sessionPool.OnSessionBind(func(ctx context.Context, s session.Session) error {
 		u.kickOldSession(ctx, s)
 		return u.rpcClient.BroadcastSessionBind(s.UID())
@@ -79,6 +109,43 @@ func (u *UniqueSession) kickOldSession(ctx context.Context, s session.Session) e
 			}).WithError(err).Warnf("kicking old session failed, forcing close")
 			oldSession.Close()
 		}
+	}
+	return nil
+}
+
+// 广播只是提示，收到后以当前权威版本决定是否踢人。
+func (u *UniqueSession) claim(ctx context.Context, s session.Session) error {
+	uid, id := s.UID(), s.ID()
+	rev, err := u.owners.ClaimSession(ctx, u.server.Type, uid, u.server.ID)
+	if err != nil {
+		return err
+	}
+	u.versions.Store(id, rev)
+	release := func() {
+		if u.versions.CompareAndDelete(id, rev) {
+			if err := u.owners.ReleaseSession(u.server.Type, uid, rev); err != nil {
+				logger.Log.Warnf("release session: %v", err)
+			}
+		}
+	}
+	u.joining.Store(uid, s)
+	defer u.joining.CompareAndDelete(uid, s)
+	register := s.OnClose
+	if x, ok := s.(interface{ OnBindingRelease(func()) error }); ok {
+		register = x.OnBindingRelease
+	}
+	if err = register(release); err != nil {
+		release()
+		return err
+	}
+	if err = u.rpcClient.BroadcastSessionBind(uid); err != nil {
+		release()
+		return err
+	}
+	owner, current, err := u.owners.SessionOwner(u.server.Type, uid)
+	if err != nil || owner != u.server.ID || current != rev {
+		release()
+		return errors.New("session ownership changed")
 	}
 	return nil
 }

@@ -23,6 +23,7 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/golang/protobuf/proto"
@@ -44,6 +45,10 @@ import (
 
 // NatsRPCClient struct
 type NatsRPCClient struct {
+	transition             sync.Mutex
+	state                  sync.RWMutex
+	stopped                bool
+	workers                taskGroup
 	conn                   *nats.Conn
 	connString             string
 	connectionTimeout      time.Duration
@@ -116,7 +121,9 @@ func (ns *NatsRPCClient) BroadcastSessionBind(uid string) error {
 
 // Send publishes a message in a given topic
 func (ns *NatsRPCClient) Send(topic string, data []byte) error {
-	if !ns.running {
+	ns.state.RLock()
+	defer ns.state.RUnlock()
+	if !ns.running || ns.conn == nil {
 		return constants.ErrRPCClientNotInitialized
 	}
 	return ns.conn.Publish(topic, data)
@@ -164,7 +171,9 @@ func (ns *NatsRPCClient) Call(
 	ctx = tracing.StartSpan(ctx, "NATS RPC Call", tags, parent)
 	defer tracing.FinishSpan(ctx, err)
 
-	if !ns.running {
+	ns.state.RLock()
+	defer ns.state.RUnlock()
+	if !ns.running || ns.conn == nil {
 		err = constants.ErrRPCClientNotInitialized
 		return nil, err
 	}
@@ -245,23 +254,36 @@ func (ns *NatsRPCClient) Call(
 
 // replaceConnection replaces the NATS connection, draining the old one
 func (ns *NatsRPCClient) replaceConnection() error {
-	return replaceNatsConnection(
-		ns.conn,
-		nil, // client doesn't have subscriptions
-		func() error { return ns.initConnection(true) },
-		"client",
-	)
+	ns.transition.Lock()
+	defer ns.transition.Unlock()
+	if ns.stopped {
+		return nats.ErrConnectionClosed
+	}
+	old := ns.conn
+	if err := ns.initConnection(true); err != nil {
+		return err
+	}
+	if old != nil {
+		ns.workers.start(func() { _ = drainAndClose(old) })
+	}
+	return nil
 }
 
 // Init inits nats rpc client
 func (ns *NatsRPCClient) Init() error {
+	ns.transition.Lock()
+	defer ns.transition.Unlock()
+	if ns.stopped {
+		return nats.ErrConnectionClosed
+	}
+
 	return ns.initConnection(false)
 }
 
 // initConnection initializes or replaces the NATS connection
 func (ns *NatsRPCClient) initConnection(isReplacement bool) error {
 	if !isReplacement {
-		ns.running = true
+
 		logger.Log.Debugf("connecting to nats (client) with timeout of %s", ns.connectionTimeout)
 	} else {
 		logger.Log.Debugf("re-initializing nats client connection")
@@ -283,7 +305,10 @@ func (ns *NatsRPCClient) initConnection(isReplacement bool) error {
 	if err != nil {
 		return err
 	}
+	ns.state.Lock()
 	ns.conn = conn
+	ns.running = true
+	ns.state.Unlock()
 
 	if isReplacement {
 		logger.Log.Infof("successfully replaced nats client connection")
@@ -299,11 +324,24 @@ func (ns *NatsRPCClient) BeforeShutdown() {}
 
 // Shutdown stops nats rpc server
 func (ns *NatsRPCClient) Shutdown() error {
-	return nil
+	ns.transition.Lock()
+	if ns.stopped {
+		ns.transition.Unlock()
+		return nil
+	}
+	ns.stopped = true
+	ns.stop()
+	c := ns.conn
+	ns.transition.Unlock()
+	err := drainAndClose(c)
+	ns.workers.Wait()
+	return err
 }
 
 func (ns *NatsRPCClient) stop() {
+	ns.state.Lock()
 	ns.running = false
+	ns.state.Unlock()
 }
 
 func (ns *NatsRPCClient) getSubscribeChannel() string {
@@ -311,5 +349,8 @@ func (ns *NatsRPCClient) getSubscribeChannel() string {
 }
 
 func (ns *NatsRPCClient) IsConnected() bool {
+	ns.state.RLock()
+	defer ns.state.RUnlock()
+
 	return ns.conn != nil && ns.conn.IsConnected()
 }

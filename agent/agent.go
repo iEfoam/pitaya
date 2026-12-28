@@ -222,9 +222,11 @@ func newAgent(
 	}
 
 	// binding session
+	a.closeMutex.Lock()
 	s := sessionPool.NewSession(a, true)
 	metrics.ReportNumberOfConnectedClients(metricsReporters, sessionPool.GetSessionCount())
 	a.Session = s
+	a.closeMutex.Unlock()
 	return a
 }
 
@@ -386,11 +388,12 @@ func (a *agentImpl) ResponseMID(ctx context.Context, mid uint, v interface{}, is
 // Any blocked Read or Write operations will be unblocked and return errors.
 func (a *agentImpl) Close() error {
 	a.closeMutex.Lock()
-	defer a.closeMutex.Unlock()
 	if a.GetStatus() == constants.StatusClosed {
+		a.closeMutex.Unlock()
 		return constants.ErrCloseClosedSession
 	}
 	a.SetStatus(constants.StatusClosed)
+	a.closeMutex.Unlock()
 
 	logger.Log.WithFields(map[string]interface{}{
 		"session_id":  a.Session.ID(),

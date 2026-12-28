@@ -65,14 +65,16 @@ type (
 
 	// Timer represents a cron job
 	Timer struct {
-		ID        int64         // timer id
-		fn        Func          // function that execute
-		createAt  int64         // timer create time
-		interval  time.Duration // execution interval
-		condition Condition     // condition to cron job execution
-		elapse    int64         // total elapse time
-		closed    int32         // is timer closed
-		counter   int           // counter
+		ID          int64         // timer id
+		fn          Func          // function that execute
+		createAt    int64         // timer create time
+		interval    time.Duration // execution interval
+		executing   atomic.Bool
+		conditionMu sync.RWMutex
+		condition   Condition // condition to cron job execution
+		elapse      int64     // total elapse time
+		closed      int32     // is timer closed
+		counter     int       // counter
 	}
 )
 
@@ -112,21 +114,20 @@ func NewTimer(fn Func, interval time.Duration, counter int) *Timer {
 
 // SetCondition sets the condition used for verifying when the cron job should run
 func (t *Timer) SetCondition(condition Condition) {
+	t.conditionMu.Lock()
 	t.condition = condition
+	t.conditionMu.Unlock()
 }
 
 // Stop turns off a timer. After Stop, fn will not be called forever
 func (t *Timer) Stop() {
-	if atomic.LoadInt32(&t.closed) > 0 {
+	if !atomic.CompareAndSwapInt32(&t.closed, 0, 1) {
 		return
 	}
-
-	// guarantee that logic is not blocked
-	if len(Manager.ChClosingTimer) < timerBacklog {
-		Manager.ChClosingTimer <- t.ID
-		atomic.StoreInt32(&t.closed, 1)
-	} else {
-		t.counter = 0 // automatically closed in next Cron
+	select {
+	case Manager.ChClosingTimer <- t.ID:
+	default:
+		RemoveTimer(t.ID)
 	}
 }
 
@@ -149,6 +150,15 @@ func Cron() {
 	Manager.timers.Range(func(idInterface, tInterface interface{}) bool {
 		t := tInterface.(*Timer)
 		id := idInterface.(int64)
+		// 同一个定时器只允许一个调度者执行，慢回调不阻塞其他定时器。
+		if !t.executing.CompareAndSwap(false, true) {
+			return true
+		}
+		defer t.executing.Store(false)
+		if atomic.LoadInt32(&t.closed) != 0 {
+			RemoveTimer(id)
+			return true
+		}
 		// prevent ChClosingTimer exceed
 		if t.counter == 0 {
 			if len(Manager.ChClosingTimer) < timerBacklog {
@@ -158,8 +168,11 @@ func Cron() {
 		}
 
 		// condition timer
-		if t.condition != nil {
-			if t.condition.Check(now) {
+		t.conditionMu.RLock()
+		condition := t.condition
+		t.conditionMu.RUnlock()
+		if condition != nil {
+			if condition.Check(now) {
 				pexec(id, t.fn)
 			}
 			return true
@@ -167,13 +180,13 @@ func Cron() {
 
 		// execute job
 		if t.createAt+t.elapse <= unn {
-			pexec(id, t.fn)
 			t.elapse += int64(t.interval)
 
 			// update timer counter
 			if t.counter != LoopForever && t.counter > 0 {
 				t.counter--
 			}
+			pexec(id, t.fn)
 		}
 		return true
 	})

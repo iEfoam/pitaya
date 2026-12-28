@@ -23,6 +23,7 @@ import (
 
 // Builder holds dependency instances for a pitaya App
 type Builder struct {
+	failures         chan bool
 	acceptors        []acceptor.Acceptor
 	postBuildHooks   []func(app Pitaya)
 	Config           config.PitayaConfig
@@ -100,6 +101,7 @@ func NewBuilder(isFrontend bool,
 	)
 
 	dieChan := make(chan bool)
+	failures := make(chan bool, 1)
 
 	metricsReporters := []metrics.Reporter{}
 	if config.Metrics.Prometheus.Enabled {
@@ -122,17 +124,17 @@ func NewBuilder(isFrontend bool,
 	var rpcClient cluster.RPCClient
 	if serverMode == Cluster {
 		var err error
-		serviceDiscovery, err = cluster.NewEtcdServiceDiscovery(config.Cluster.SD.Etcd, server, dieChan)
+		serviceDiscovery, err = cluster.NewEtcdServiceDiscovery(config.Cluster.SD.Etcd, server, failures)
 		if err != nil {
 			logger.Log.Fatalf("error creating default cluster service discovery component: %s", err.Error())
 		}
 
-		rpcServer, err = cluster.NewNatsRPCServer(config.Cluster.RPC.Server.Nats, server, metricsReporters, dieChan, sessionPool)
+		rpcServer, err = cluster.NewNatsRPCServer(config.Cluster.RPC.Server.Nats, server, metricsReporters, failures, sessionPool)
 		if err != nil {
 			logger.Log.Fatalf("error setting default cluster rpc server component: %s", err.Error())
 		}
 
-		rpcClient, err = cluster.NewNatsRPCClient(config.Cluster.RPC.Client.Nats, server, metricsReporters, dieChan)
+		rpcClient, err = cluster.NewNatsRPCClient(config.Cluster.RPC.Client.Nats, server, metricsReporters, failures)
 		if err != nil {
 			logger.Log.Fatalf("error setting default cluster rpc client component: %s", err.Error())
 		}
@@ -154,10 +156,10 @@ func NewBuilder(isFrontend bool,
 	}
 
 	return &Builder{
-		acceptors:        []acceptor.Acceptor{},
-		postBuildHooks:   make([]func(app Pitaya), 0),
-		Config:           config,
-		DieChan:          dieChan,
+		acceptors:      []acceptor.Acceptor{},
+		postBuildHooks: make([]func(app Pitaya), 0),
+		Config:         config,
+		DieChan:        dieChan, failures: failures,
 		PacketDecoder:    codec.NewPomeloPacketDecoder(),
 		PacketEncoder:    codec.NewPomeloPacketEncoder(),
 		MessageEncoder:   message.NewMessagesEncoder(config.Handler.Messages.Compression),
@@ -268,6 +270,7 @@ func (builder *Builder) Build() Pitaya {
 		builder.Config,
 	)
 
+	app.failures = builder.failures
 	for _, postBuildHook := range builder.postBuildHooks {
 		postBuildHook(app)
 	}

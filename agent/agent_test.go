@@ -788,31 +788,19 @@ func TestAgentClose(t *testing.T) {
 	assert.NoError(t, err)
 
 	// validate channels are closed
-	stopWrite := false
-	stopHeartbeat := false
-	die := false
-	go func() {
-		for {
-			select {
-			case <-ag.chStopWrite:
-				stopWrite = true
-			case <-ag.chStopHeartbeat:
-				stopHeartbeat = true
-			case <-ag.chDie:
-				die = true
-			}
-		}
-	}()
-
 	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	mockConn.EXPECT().Close()
 	err = ag.Close()
 	assert.NoError(t, err)
 	assert.Equal(t, ag.state, constants.StatusClosed)
 	assert.True(t, expected)
-	helpers.ShouldEventuallyReturn(
-		t, func() bool { return stopWrite && stopHeartbeat && die },
-		true, 50*time.Millisecond, 500*time.Millisecond)
+	for _, ch := range []chan struct{}{ag.chStopWrite, ag.chStopHeartbeat, ag.chDie} {
+		select {
+		case <-ch:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("shutdown signal missing")
+		}
+	}
 }
 
 func TestAgentRemoteAddr(t *testing.T) {
@@ -1173,22 +1161,16 @@ func TestAgentHeartbeat(t *testing.T) {
 	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	mockConn.EXPECT().Close().MaxTimes(1)
 
-	die := false
-	go func() {
-		for {
-			select {
-			case <-ag.chDie:
-				die = true
-			}
-		}
-	}()
-
 	go ag.heartbeat()
 	for i := 0; i < 2; i++ {
 		pWrite := helpers.ShouldEventuallyReceive(t, ag.chSend, 1100*time.Millisecond).(pendingWrite)
 		assert.Equal(t, pendingWrite{data: hbd}, pWrite)
 	}
-	helpers.ShouldEventuallyReturn(t, func() bool { return die }, true, 500*time.Millisecond, 5*time.Second)
+	select {
+	case <-ag.chDie:
+	case <-time.After(5 * time.Second):
+		t.Fatal("agent did not exit")
+	}
 }
 
 func TestAgentHeartbeatExitsIfConnError(t *testing.T) {
@@ -1208,23 +1190,17 @@ func TestAgentHeartbeatExitsIfConnError(t *testing.T) {
 	mockConn.EXPECT().RemoteAddr().AnyTimes().Return(&mockAddr{})
 	mockConn.EXPECT().Close().MaxTimes(1)
 
-	die := false
-	go func() {
-		for {
-			select {
-			case <-ag.chDie:
-				die = true
-			}
-		}
-	}()
-
 	go ag.heartbeat()
 	for i := 0; i < 2; i++ {
 		pWrite := helpers.ShouldEventuallyReceive(t, ag.chSend, 1100*time.Millisecond).(pendingWrite)
 		assert.Equal(t, pendingWrite{data: hbd}, pWrite)
 	}
 
-	helpers.ShouldEventuallyReturn(t, func() bool { return die }, true, 500*time.Millisecond, 2*time.Second)
+	select {
+	case <-ag.chDie:
+	case <-time.After(2 * time.Second):
+		t.Fatal("agent did not exit")
+	}
 }
 
 func TestAgentHeartbeatExitsOnStopHeartbeat(t *testing.T) {
@@ -1287,9 +1263,18 @@ func TestAgentWriteChSend(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		wg.Done()
 	})
-	go ag.write()
+	ag.chStopWrite = make(chan struct{})
+	finished := make(chan struct{})
+	go func() { defer close(finished); ag.write() }()
 	ag.chSend <- pendingWrite{ctx: ctx, data: expectedPacket, err: nil}
 	wg.Wait()
+	ag.SetStatus(constants.StatusClosed)
+	close(ag.chStopWrite)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("write worker still running")
+	}
 }
 
 func TestAgentHandle(t *testing.T) {
@@ -1312,15 +1297,6 @@ func TestAgentHandle(t *testing.T) {
 	mockConn.EXPECT().Write(hbd).Return(0, nil).Times(2)
 	var wg sync.WaitGroup
 	wg.Add(1)
-	closed := false
-	go func() {
-		for {
-			select {
-			case <-ag.chDie:
-				closed = true
-			}
-		}
-	}()
 
 	mockConn.EXPECT().SetWriteDeadline(gomock.Any()).Return(nil).Times(3)
 	mockConn.EXPECT().Write(expectedBytes).Return(0, nil).Do(func(d []byte) {
@@ -1336,7 +1312,11 @@ func TestAgentHandle(t *testing.T) {
 	go ag.Handle()
 
 	wg.Wait()
-	helpers.ShouldEventuallyReturn(t, func() bool { return closed }, true, 50*time.Millisecond, 5*time.Second)
+	select {
+	case <-ag.chDie:
+	case <-time.After(5 * time.Second):
+		t.Fatal("agent did not exit")
+	}
 }
 
 func TestNatsRPCServerReportMetrics(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -36,6 +37,8 @@ import (
 
 // WSAcceptor struct
 type WSAcceptor struct {
+	stateMu  sync.RWMutex
+	stopped  bool
 	addr     string
 	connChan chan PlayerConn
 	listener net.Listener
@@ -66,15 +69,21 @@ func NewWSAcceptor(addr string, certs ...string) *WSAcceptor {
 }
 
 func (w *WSAcceptor) IsRunning() bool {
-        return w.running
+	w.stateMu.RLock()
+	defer w.stateMu.RUnlock()
+
+	return w.running
 }
 
 func (w *WSAcceptor) GetConfiguredAddress() string {
-        return w.addr
+	return w.addr
 }
 
 // GetAddr returns the addr the acceptor will listen on
 func (w *WSAcceptor) GetAddr() string {
+	w.stateMu.RLock()
+	defer w.stateMu.RUnlock()
+
 	if w.listener != nil {
 		return w.listener.Addr().String()
 	}
@@ -133,8 +142,15 @@ func (w *WSAcceptor) ListenAndServe() {
 	if err != nil {
 		logger.Log.Fatalf("Failed to listen: %s", err.Error())
 	}
+	w.stateMu.Lock()
+	if w.stopped {
+		w.stateMu.Unlock()
+		listener.Close()
+		return
+	}
 	w.listener = listener
 	w.running = true
+	w.stateMu.Unlock()
 	w.serve(&upgrader)
 }
 
@@ -155,7 +171,15 @@ func (w *WSAcceptor) ListenAndServeTLS(cert, key string) {
 	if err != nil {
 		logger.Log.Fatalf("Failed to listen: %s", err.Error())
 	}
+	w.stateMu.Lock()
+	if w.stopped {
+		w.stateMu.Unlock()
+		listener.Close()
+		return
+	}
 	w.listener = listener
+	w.running = true
+	w.stateMu.Unlock()
 	w.serve(&upgrader)
 }
 
@@ -170,10 +194,17 @@ func (w *WSAcceptor) serve(upgrader *websocket.Upgrader) {
 
 // Stop stops the acceptor
 func (w *WSAcceptor) Stop() {
+	w.stateMu.Lock()
+	if w.stopped {
+		w.stateMu.Unlock()
+		return
+	}
+	w.stopped = true
 	w.running = false
-	err := w.listener.Close()
-	if err != nil {
-		logger.Log.Errorf("Failed to stop: %s", err.Error())
+	ln := w.listener
+	w.stateMu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
 	}
 }
 

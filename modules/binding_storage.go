@@ -23,19 +23,22 @@ package modules
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.etcd.io/etcd/client/v3/namespace"
 	"github.com/topfreegames/pitaya/v2/cluster"
 	"github.com/topfreegames/pitaya/v2/config"
 	"github.com/topfreegames/pitaya/v2/constants"
 	"github.com/topfreegames/pitaya/v2/logger"
 	"github.com/topfreegames/pitaya/v2/session"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/client/v3/namespace"
 )
 
 // ETCDBindingStorage module that uses etcd to keep in which frontend server each user is bound
 type ETCDBindingStorage struct {
+	leaseMu sync.RWMutex
+	once    sync.Once
 	Base
 	cli             *clientv3.Client
 	etcdEndpoints   []string
@@ -68,7 +71,7 @@ func getUserBindingKey(uid, frontendType string) string {
 
 // PutBinding puts the binding info into etcd
 func (b *ETCDBindingStorage) PutBinding(uid string) error {
-	_, err := b.cli.Put(context.Background(), getUserBindingKey(uid, b.thisServer.Type), b.thisServer.ID, clientv3.WithLease(b.leaseID))
+	_, err := b.cli.Put(context.Background(), getUserBindingKey(uid, b.thisServer.Type), b.thisServer.ID, clientv3.WithLease(b.lease()))
 	return err
 }
 
@@ -91,23 +94,37 @@ func (b *ETCDBindingStorage) GetUserFrontendID(uid, frontendType string) (string
 	return string(etcdRes.Kvs[0].Value), nil
 }
 
-func (b *ETCDBindingStorage) setupOnSessionCloseCB() {
-	b.sessionPool.OnSessionClose(func(s session.Session) {
-		if s.UID() != "" {
-			err := b.removeBinding(s.UID())
-			if err != nil {
-				logger.Log.Errorf("error removing binding info from storage: %v", err)
-			}
-		}
-	})
+func (b *ETCDBindingStorage) lease() clientv3.LeaseID {
+	b.leaseMu.RLock()
+	defer b.leaseMu.RUnlock()
+	return b.leaseID
 }
-
 func (b *ETCDBindingStorage) setupOnAfterSessionBindCB() {
 	b.sessionPool.OnAfterSessionBind(func(ctx context.Context, s session.Session) error {
-		return b.PutBinding(s.UID())
+		key := getUserBindingKey(s.UID(), b.thisServer.Type)
+		res, err := b.cli.Put(ctx, key, b.thisServer.ID, clientv3.WithLease(b.lease()))
+		if err != nil {
+			return err
+		}
+		revision := res.Header.Revision
+		cleanup := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), b.etcdDialTimeout)
+			defer cancel()
+			_, err := b.cli.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "=", revision)).Then(clientv3.OpDelete(key)).Commit()
+			if err != nil {
+				logger.Log.Warnf("binding cleanup: %v", err)
+			}
+		}
+		register := s.OnClose
+		if x, ok := s.(interface{ OnBindingRelease(func()) error }); ok {
+			register = x.OnBindingRelease
+		}
+		if err = register(cleanup); err != nil {
+			cleanup()
+		}
+		return err
 	})
 }
-
 func (b *ETCDBindingStorage) watchLeaseChan(c <-chan *clientv3.LeaseKeepAliveResponse) {
 	for {
 		select {
@@ -120,7 +137,11 @@ func (b *ETCDBindingStorage) watchLeaseChan(c <-chan *clientv3.LeaseKeepAliveRes
 					err := b.bootstrapLease()
 					if err != nil {
 						logger.Log.Warn("[binding storage] sd: error rebootstrapping lease, will retry in 5 seconds")
-						time.Sleep(5 * time.Second)
+						select {
+						case <-b.stopChan:
+							return
+						case <-time.After(5 * time.Second):
+						}
 						continue
 					} else {
 						return
@@ -137,16 +158,25 @@ func (b *ETCDBindingStorage) bootstrapLease() error {
 	if err != nil {
 		return err
 	}
+	b.leaseMu.Lock()
 	b.leaseID = l.ID
+	b.leaseMu.Unlock()
 	logger.Log.Debugf("[binding storage] sd: got leaseID: %x", l.ID)
 	// this will keep alive forever, when channel c is closed
 	// it means we probably have to rebootstrap the lease
-	c, err := b.cli.KeepAlive(context.TODO(), b.leaseID)
+	c, err := b.cli.KeepAlive(context.TODO(), l.ID)
 	if err != nil {
 		return err
 	}
 	// need to receive here as per etcd docs
-	<-c
+	select {
+	case <-b.stopChan:
+		return context.Canceled
+	case _, ok := <-c:
+		if !ok {
+			return context.Canceled
+		}
+	}
 	go b.watchLeaseChan(c)
 	return nil
 }
@@ -173,7 +203,7 @@ func (b *ETCDBindingStorage) Init() error {
 	}
 
 	if b.thisServer.Frontend {
-		b.setupOnSessionCloseCB()
+
 		b.setupOnAfterSessionBindCB()
 	}
 
@@ -182,6 +212,12 @@ func (b *ETCDBindingStorage) Init() error {
 
 // Shutdown executes on shutdown and will clean etcd
 func (b *ETCDBindingStorage) Shutdown() error {
-	close(b.stopChan)
-	return b.cli.Close()
+	var err error
+	b.once.Do(func() {
+		close(b.stopChan)
+		if b.cli != nil {
+			err = b.cli.Close()
+		}
+	})
+	return err
 }

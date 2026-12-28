@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -132,6 +133,9 @@ type Pitaya interface {
 
 // App is the base app struct
 type App struct {
+	shutdownOnce      sync.Once
+	stateMu           sync.RWMutex
+	failures          chan bool
 	acceptors         []acceptor.Acceptor
 	config            config.PitayaConfig
 	debug             bool
@@ -266,6 +270,8 @@ func (app *App) GetServers() []*cluster.Server {
 // doesn't cover acceptors, only the pitaya internal registration and modules
 // initialization.
 func (app *App) IsRunning() bool {
+	app.stateMu.RLock()
+	defer app.stateMu.RUnlock()
 	return app.running
 }
 
@@ -335,7 +341,9 @@ func (app *App) Start() {
 
 	defer func() {
 		timer.GlobalTicker.Stop()
+		app.stateMu.Lock()
 		app.running = false
+		app.stateMu.Unlock()
 	}()
 
 	signal.Notify(app.sgChan, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM)
@@ -351,6 +359,8 @@ func (app *App) Start() {
 
 	// stop server
 	select {
+	case <-app.failures:
+		logger.Log.Warn("cluster transport stopped")
 	case <-app.dieChan:
 		logger.Log.Warn("the app will shutdown in a few seconds")
 	case s := <-app.sgChan:
@@ -384,11 +394,22 @@ func (app *App) Start() {
 
 	app.Shutdown()
 	close(app.externalDieChan)
-	close(app.sgChan)
+	signal.Stop(app.sgChan)
+	for _, a := range app.acceptors {
+		if a.IsRunning() {
+			a.Stop()
+		}
+	}
 
 	logger.Log.Warn("server is stopping...")
 
-	app.sessionPool.CloseAll()
+	if pool, ok := app.sessionPool.(interface{ CloseAllContext(context.Context) }); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), app.config.Session.Drain.Timeout)
+		pool.CloseAllContext(ctx)
+		cancel()
+	} else {
+		app.sessionPool.CloseAll()
+	}
 	app.shutdownModules()
 	app.shutdownComponents()
 }
@@ -400,14 +421,34 @@ func (app *App) listen() {
 	timer.GlobalTicker = time.NewTicker(timer.Precision)
 
 	logger.Log.Infof("starting server %s:%s", app.server.Type, app.server.ID)
+	if app.handlerService != nil {
+		app.handlerService.SetShutdown(app.dieChan)
+	}
 	for i := 0; i < app.config.Concurrency.Handler.Dispatch; i++ {
 		go app.handlerService.Dispatch(i)
 	}
+	if app.serverMode == Cluster && app.server.Frontend && app.config.Session.Unique {
+		unique := mods.NewUniqueSession(app.server, app.rpcServer, app.rpcClient, app.sessionPool)
+		app.remoteService.AddRemoteBindingListener(unique)
+		unique.UseDiscovery(app.serviceDiscovery)
+		app.RegisterModule(unique, "uniqueSession")
+	}
+
+	app.startModules()
+
 	for _, acc := range app.acceptors {
 		a := acc
 		go func() {
-			for conn := range a.GetConnChan() {
-				go app.handlerService.Handle(conn)
+			for {
+				select {
+				case <-app.dieChan:
+					return
+				case conn, ok := <-a.GetConnChan():
+					if !ok {
+						return
+					}
+					go app.handlerService.Handle(conn)
+				}
 			}
 		}()
 		if app.config.Acceptor.ProxyProtocol {
@@ -422,27 +463,26 @@ func (app *App) listen() {
 		logger.Log.Infof("Waiting for Acceptor %s to start on addr %s", reflect.TypeOf(a), a.GetConfiguredAddress())
 
 		for !a.IsRunning() {
+			select {
+			case <-app.dieChan:
+				return
+			case <-time.After(time.Millisecond):
+			}
 		}
 
 		logger.Log.Infof("Acceptor %s on addr %s is now accepting connections", reflect.TypeOf(a), a.GetAddr())
 	}
 
-	if app.serverMode == Cluster && app.server.Frontend && app.config.Session.Unique {
-		unique := mods.NewUniqueSession(app.server, app.rpcServer, app.rpcClient, app.sessionPool)
-		app.remoteService.AddRemoteBindingListener(unique)
-		app.RegisterModule(unique, "uniqueSession")
-	}
-
-	app.startModules()
-
 	logger.Log.Info("all modules started!")
 
+	app.stateMu.Lock()
 	app.running = true
+	app.stateMu.Unlock()
 }
 
 // SetDictionary sets routes map
 func (app *App) SetDictionary(dict map[string]uint16) error {
-	if app.running {
+	if app.IsRunning() {
 		return constants.ErrChangeDictionaryWhileRunning
 	}
 	return message.SetDictionary(dict)
@@ -454,7 +494,7 @@ func (app *App) AddRoute(
 	routingFunction router.RoutingFunc,
 ) error {
 	if app.router != nil {
-		if app.running {
+		if app.IsRunning() {
 			return constants.ErrChangeRouteWhileRunning
 		}
 		app.router.AddRoute(serverType, routingFunction)
@@ -466,11 +506,13 @@ func (app *App) AddRoute(
 
 // Shutdown send a signal to let 'pitaya' shutdown itself.
 func (app *App) Shutdown() {
-	select {
-	case <-app.dieChan: // prevent closing closed channel
-	default:
-		close(app.dieChan)
-	}
+	app.shutdownOnce.Do(func() {
+		select {
+		case <-app.dieChan:
+		default:
+			close(app.dieChan)
+		}
+	})
 }
 
 // Error creates a new error with a code, message and metadata
