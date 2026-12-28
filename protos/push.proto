@@ -1,0 +1,12 @@
+syntax = "proto3";
+package protos;
+option go_package = "github.com/topfreegames/pitaya/v2/protos";
+
+message Push {
+  string route = 1;
+  string uid = 2;
+  bytes data = 3;
+  // 会话推送必须同时命中原网关和连接。两者为空时保留 UID 广播语义。
+  string frontend_id = 4;
+  int64 session_id = 5;
+}

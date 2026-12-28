@@ -44,7 +44,8 @@ type Remote struct {
 	Session          session.Session // session
 	chDie            chan struct{}   // wait for close
 	messageEncoder   message.Encoder
-	encoder          codec.PacketEncoder      // binary encoder
+	encoder          codec.PacketEncoder // binary encoder
+	sourceSession    int64
 	frontendID       string                   // the frontend that sent the request
 	reply            string                   // nats reply topic
 	rpcClient        cluster.RPCClient        // rpc client
@@ -71,8 +72,8 @@ func NewRemote(
 		encoder:          encoder,
 		rpcClient:        rpcClient,
 		serviceDiscovery: serviceDiscovery,
-		frontendID:       frontendID,
-		messageEncoder:   messageEncoder,
+		frontendID:       frontendID, sourceSession: sess.GetId(),
+		messageEncoder: messageEncoder,
 	}
 
 	// binding session
@@ -209,6 +210,10 @@ func (a *Remote) sendPush(m pendingMessage, userID string, sv *cluster.Server) (
 		Route: m.route,
 		Uid:   a.Session.UID(),
 		Data:  payload,
+	}
+	if a.sourceSession != 0 {
+		push.FrontendId = a.frontendID
+		push.SessionId = a.sourceSession
 	}
 	return a.rpcClient.SendPush(userID, sv, push)
 }

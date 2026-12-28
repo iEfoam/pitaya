@@ -56,7 +56,17 @@ func NewUniqueSession(server *cluster.Server, rpcServer cluster.RPCServer, rpcCl
 }
 
 // UseDiscovery 仅在发现服务支持线性一致的归属查询时启用版本校验。
-func (u *UniqueSession) UseDiscovery(sd cluster.ServiceDiscovery) { u.owners, _ = sd.(ownership) }
+func (u *UniqueSession) UseDiscovery(sd cluster.ServiceDiscovery) {
+	u.owners, _ = sd.(ownership)
+	if x, ok := sd.(interface {
+		SetOwnershipCheck(func(int64, map[string]int64))
+	}); ok {
+		x.SetOwnershipCheck(u.checkOwners)
+	}
+	if x, ok := sd.(interface{ SetLeaseLostHandler(func()) }); ok {
+		x.SetLeaseLostHandler(u.invalidate)
+	}
+}
 
 // OnUserBind method should be called when a user binds a session in remote servers
 func (u *UniqueSession) OnUserBind(uid, fid string) {
@@ -148,4 +158,24 @@ func (u *UniqueSession) claim(ctx context.Context, s session.Session) error {
 		return errors.New("session ownership changed")
 	}
 	return nil
+}
+
+// 已经失效的租约不能作为继续游戏的身份凭据。
+func (u *UniqueSession) invalidate() {
+	u.sessionPool.ForEachSession(func(s session.Session) {
+		if s.GetIsFrontend() && s.UID() != "" {
+			s.Close()
+		}
+	})
+}
+
+// 只处理快照之前完成的归属，保留已经更新的会话。
+func (u *UniqueSession) checkOwners(revision int64, owned map[string]int64) {
+	u.sessionPool.ForEachSession(func(s session.Session) {
+		uid := s.UID()
+		v, ok := u.versions.Load(s.ID())
+		if ok && uid != "" && v.(int64) <= revision && owned[uid] != v.(int64) && s.UID() == uid {
+			s.Close()
+		}
+	})
 }
