@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/topfreegames/pitaya/v2/cluster"
 	"github.com/topfreegames/pitaya/v2/logger"
@@ -131,8 +132,13 @@ func (u *UniqueSession) claim(ctx context.Context, s session.Session) error {
 		return err
 	}
 	u.versions.Store(id, rev)
+	var published atomic.Bool
 	release := func() {
 		if u.versions.CompareAndDelete(id, rev) {
+			if x, ok := u.owners.(interface{ ScheduleRelease(string, string, int64) }); ok && !published.Load() {
+				x.ScheduleRelease(u.server.Type, uid, rev)
+				return
+			}
 			if err := u.owners.ReleaseSession(u.server.Type, uid, rev); err != nil {
 				logger.Log.Warnf("release session: %v", err)
 			}
@@ -152,11 +158,20 @@ func (u *UniqueSession) claim(ctx context.Context, s session.Session) error {
 		release()
 		return err
 	}
-	owner, current, err := u.owners.SessionOwner(u.server.Type, uid)
-	if err != nil || owner != u.server.ID || current != rev {
+	var owner string
+	var current int64
+	if x, ok := u.owners.(interface {
+		SessionOwnerContext(context.Context, string, string) (string, int64, error)
+	}); ok {
+		owner, current, err = x.SessionOwnerContext(ctx, u.server.Type, uid)
+	} else {
+		owner, current, err = u.owners.SessionOwner(u.server.Type, uid)
+	}
+	if ctx.Err() != nil || err != nil || owner != u.server.ID || current != rev {
 		release()
 		return errors.New("session ownership changed")
 	}
+	published.Store(true)
 	return nil
 }
 

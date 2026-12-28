@@ -22,6 +22,7 @@ package pitaya
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/topfreegames/pitaya/v2/interfaces"
 	"github.com/topfreegames/pitaya/v2/logger"
@@ -146,7 +147,9 @@ func (app *App) maxModuleSessionCount() int64 {
 // shutdownModules starts all modules in reverse order
 func (app *App) shutdownModules() {
 	for i := len(app.modulesArr) - 1; i >= 0; i-- {
+		started := time.Now()
 		app.modulesArr[i].module.BeforeShutdown()
+		logger.Log.Infof("before-stop module=%s duration=%s", app.modulesArr[i].name, time.Since(started))
 	}
 
 	for i := len(app.modulesArr) - 1; i >= 0; i-- {
@@ -154,9 +157,10 @@ func (app *App) shutdownModules() {
 		mod := app.modulesArr[i].module
 
 		logger.Log.Debugf("stopping module: %s", name)
+		started := time.Now()
 		if err := mod.Shutdown(); err != nil {
 			logger.Log.Warnf("error stopping module: %s", name)
 		}
-		logger.Log.Infof("module: %s stopped!", name)
+		logger.Log.Infof("stop module=%s duration=%s", name, time.Since(started))
 	}
 }

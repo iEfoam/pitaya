@@ -44,6 +44,8 @@ type Builder struct {
 	Worker           *worker.Worker
 	RemoteHooks      *pipeline.RemoteHooks
 	HandlerHooks     *pipeline.HandlerHooks
+	// 隔离可能阻塞的本地路由，每条路由独享有界队列。
+	Executors map[string]service.RouteExecutor
 }
 
 // PitayaBuilder Builder interface
@@ -207,7 +209,7 @@ func (builder *Builder) Build() Pitaya {
 		}
 
 		builder.Router.SetServiceDiscovery(builder.ServiceDiscovery)
-		builder.Router.ConfigureIsolation(builder.Config.Cluster.RPC.Client.Nats.RequestTimeout)
+		builder.Router.ConfigureIsolation(max(builder.Config.Cluster.RPC.Client.Nats.RequestTimeout, builder.Config.Cluster.SD.Etcd.Heartbeat.TTL))
 
 		remoteService = service.NewRemoteService(
 			builder.RPCClient,
@@ -252,6 +254,7 @@ func (builder *Builder) Build() Pitaya {
 		handlerPool,
 	)
 
+	handlerService.ConfigureExecutors(builder.Executors)
 	app := NewApp(
 		builder.ServerMode,
 		builder.Serializer,

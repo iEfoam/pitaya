@@ -11,13 +11,23 @@ import (
 )
 
 // 只撤销测试自己创建的租约，验证重新注册前先隔离旧会话。
-func TestAuditLeaseRevoked(t *testing.T) {
+type leaseLossCase struct{ multi bool }
+
+func TestAuditLeaseRevoked(t *testing.T)         { leaseLossCase{}.run(t) }
+func TestAuditEndpointLeaseRevoked(t *testing.T) { leaseLossCase{multi: true}.run(t) }
+func (c leaseLossCase) run(t *testing.T) {
 	port := os.Getenv("PITAYA_TEST_ETCD_PORT")
 	if port == "" {
 		t.Skip("requires isolated etcd")
 	}
 	cfg := config.NewDefaultPitayaConfig().Cluster.SD.Etcd
 	cfg.Endpoints = []string{"127.0.0.1:" + port}
+	if c.multi {
+		// 附加不可用的本地端点，覆盖多端点独立续租和停服取消。
+		cfg.Endpoints = append(cfg.Endpoints, "127.0.0.1:0")
+		cfg.Heartbeat.TTL = 3 * time.Second
+		cfg.DialTimeout = time.Second
+	}
 	cfg.Prefix = "test/" + uuid.NewString() + "/"
 	d, err := NewEtcdServiceDiscovery(cfg, &Server{Type: "gateway", ID: "test", Frontend: true}, make(chan bool, 1))
 	if err != nil {
