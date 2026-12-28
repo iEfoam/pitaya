@@ -208,7 +208,10 @@ func (ns *NatsRPCServer) subscribeToUserKickChannel(uid string, svType string) (
 }
 
 func (ns *NatsRPCServer) subscribeToUserMessages(uid string, svType string) (*nats.Subscription, error) {
-	sub, err := ns.conn.Subscribe(GetUserMessagesTopic(uid, svType), func(msg *nats.Msg) {
+	return ns.subscribePush(GetUserMessagesTopic(uid, svType))
+}
+func (ns *NatsRPCServer) subscribePush(topic string) (*nats.Subscription, error) {
+	sub, err := ns.conn.Subscribe(topic, func(msg *nats.Msg) {
 		push := &protos.Push{}
 		err := proto.Unmarshal(msg.Data, push)
 		if err != nil {
@@ -470,6 +473,10 @@ func (ns *NatsRPCServer) initConnection(isReplacement bool) error {
 	if err == nil {
 		err = ns.subscribeToBindingsChannel()
 	}
+	// 仅为声明能力的网关预建稳定订阅，登录后第一条回复不依赖 UID 订阅跨节点传播。
+	if err == nil && ns.server.Frontend && ns.server.Metadata[sessionPushFeature] == "1" {
+		_, err = ns.subscribePush(ns.server.sessionPushTopic())
+	}
 	pending := make(map[session.Session][]*nats.Subscription)
 	if err == nil && isReplacement && ns.server.Frontend && ns.sessionPool != nil {
 		ns.sessionPool.ForEachSession(func(sess session.Session) {
@@ -582,4 +589,26 @@ func (ns *NatsRPCServer) IsConnected() bool {
 	defer ns.state.RUnlock()
 
 	return ns.conn != nil && ns.conn.IsConnected()
+}
+
+const sessionPushFeature = "pitaya.session-push.v1"
+
+// EnableSessionPush 仅在 Build 前调用。复制元数据以免修改业务传入的 map。
+func (ns *NatsRPCServer) EnableSessionPush() {
+	if !ns.server.Frontend {
+		return
+	}
+	m := make(map[string]string, len(ns.server.Metadata)+1)
+	for k, v := range ns.server.Metadata {
+		m[k] = v
+	}
+	m[sessionPushFeature] = "1"
+	ns.server.Metadata = m
+}
+func (s *Server) sessionPushTopic() string { return getChannel(s.Type, s.ID) + "/session-push" }
+func (s *Server) pushTopic(uid string, p *protos.Push) string {
+	if s.Frontend && s.Metadata[sessionPushFeature] == "1" && p.GetFrontendId() == s.ID && p.GetSessionId() != 0 && p.GetUid() == uid {
+		return s.sessionPushTopic()
+	}
+	return GetUserMessagesTopic(uid, s.Type)
 }

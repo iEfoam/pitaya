@@ -393,6 +393,9 @@ func (app *App) Start() {
 	}
 
 	app.Shutdown()
+	if app.handlerService != nil {
+		app.handlerService.StopQueues()
+	}
 	close(app.externalDieChan)
 	signal.Stop(app.sgChan)
 	for _, a := range app.acceptors {

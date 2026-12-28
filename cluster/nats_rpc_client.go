@@ -46,6 +46,12 @@ import (
 // NatsRPCClient struct
 type NatsRPCClient struct {
 	transition             sync.Mutex
+	placement              ServiceDiscovery
+	passive                *NatsRPCServer
+	lastReported           string
+	reportLease            int64
+	interval               time.Duration
+	balanceDone            chan struct{}
 	state                  sync.RWMutex
 	stopped                bool
 	workers                taskGroup
@@ -131,7 +137,7 @@ func (ns *NatsRPCClient) Send(topic string, data []byte) error {
 
 // SendPush sends a message to a user
 func (ns *NatsRPCClient) SendPush(userID string, frontendSv *Server, push *protos.Push) error {
-	topic := GetUserMessagesTopic(userID, frontendSv.Type)
+	topic := frontendSv.pushTopic(userID, push)
 	msg, err := proto.Marshal(push)
 	if err != nil {
 		return err
@@ -277,7 +283,14 @@ func (ns *NatsRPCClient) Init() error {
 		return nats.ErrConnectionClosed
 	}
 
-	return ns.initConnection(false)
+	if err := ns.initConnection(false); err != nil {
+		return err
+	}
+	if ns.interval > 0 && ns.placement != nil && ns.balanceDone == nil {
+		ns.balanceDone = make(chan struct{})
+		ns.workers.start(ns.balance)
+	}
+	return nil
 }
 
 // initConnection initializes or replaces the NATS connection
@@ -330,6 +343,9 @@ func (ns *NatsRPCClient) Shutdown() error {
 		return nil
 	}
 	ns.stopped = true
+	if ns.balanceDone != nil {
+		close(ns.balanceDone)
+	}
 	ns.stop()
 	c := ns.conn
 	ns.transition.Unlock()

@@ -64,6 +64,7 @@ type (
 	HandlerService struct {
 		done <-chan bool
 		baseService
+		executors        map[string]*routeQueue
 		chLocalProcess   chan unhandledMessage // channel of messages that will be processed locally
 		chRemoteProcess  chan unhandledMessage // channel of messages that will be processed remotely
 		decoder          codec.PacketDecoder   // binary decoder
@@ -122,7 +123,7 @@ func NewHandlerService(
 }
 
 // Dispatch message to corresponding logic handler
-func (h *HandlerService) SetShutdown(done <-chan bool) { h.done = done }
+func (h *HandlerService) SetShutdown(done <-chan bool) { h.done = done; h.startQueues() }
 func (h *HandlerService) Dispatch(thread int) {
 	// TODO: This timer is being stopped multiple times, it probably doesn't need to be stopped here
 	defer timer.GlobalTicker.Stop()
@@ -359,6 +360,7 @@ func (h *HandlerService) processMessage(a agent.Agent, msg *message.Message) {
 		r.SvType = h.server.Type
 	}
 
+	request := msg.Type == message.Request
 	message := unhandledMessage{
 		ctx:   ctx,
 		agent: a,
@@ -366,6 +368,12 @@ func (h *HandlerService) processMessage(a agent.Agent, msg *message.Message) {
 		msg:   msg,
 	}
 	if r.SvType == h.server.Type {
+		if q := h.executors[r.String()]; q != nil && request {
+			if err := q.submit(message); err != nil {
+				a.AnswerWithError(ctx, msg.ID, err)
+			}
+			return
+		}
 		select {
 		case <-h.done:
 			return

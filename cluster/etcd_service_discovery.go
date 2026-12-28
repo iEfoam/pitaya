@@ -26,7 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
-	"slices"
+
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +45,8 @@ import (
 
 type etcdServiceDiscovery struct {
 	leaseReady             atomic.Bool
+	probePeriod            time.Duration
+	releaseWake            chan struct{}
 	keep                   <-chan *clientv3.LeaseKeepAliveResponse
 	cancelKeep             context.CancelFunc
 	lost                   func()
@@ -260,7 +262,21 @@ func (sd *etcdServiceDiscovery) grant(parent context.Context) error {
 			stop()
 		}
 	}()
-	c, err := sd.cli.KeepAlive(keepCtx, l.ID)
+	var c <-chan *clientv3.LeaseKeepAliveResponse
+	if sd.ownsClient && len(sd.etcdEndpoints) > 1 {
+		first, e := sd.cli.KeepAliveOnce(ctx, l.ID)
+		if e != nil {
+			return e
+		}
+		if first == nil || first.ID != l.ID || first.TTL <= 0 {
+			return errors.New("invalid initial lease reply")
+		}
+		ready := make(chan *clientv3.LeaseKeepAliveResponse, 1)
+		ready <- first
+		c = ready
+	} else {
+		c, err = sd.cli.KeepAlive(keepCtx, l.ID)
+	}
 	if err != nil {
 		return err
 	}
@@ -320,7 +336,12 @@ func (sd *etcdServiceDiscovery) register(ctx context.Context, server *Server) er
 	}
 	if sd.keep != nil && !sd.leaseReady.Swap(true) {
 		stream := sd.keep
-		sd.workers.start(func() { sd.watchLeaseChan(stream) })
+		id := sd.leaseID
+		if sd.ownsClient && len(sd.etcdEndpoints) > 1 {
+			sd.workers.start(func() { sd.maintain(id) })
+		} else {
+			sd.workers.start(func() { sd.watchLeaseChan(stream) })
+		}
 	}
 	return nil
 }
@@ -463,6 +484,7 @@ func (sd *etcdServiceDiscovery) InitETCDClient() error {
 		return err
 	}
 	sd.ownsClient = true
+	sd.releaseWake = make(chan struct{}, 1)
 	sd.cli = cli
 
 	// namespaced etcd :)
@@ -490,6 +512,9 @@ func (sd *etcdServiceDiscovery) Init() error {
 	if sd.ownsClient && len(sd.etcdEndpoints) > 1 {
 		sd.workers.start(sd.watchEndpoints)
 	}
+	if sd.releaseWake != nil {
+		sd.workers.start(sd.flushReleases)
+	}
 	sd.watchEtcdChanges()
 
 	if err = sd.bootstrap(); err != nil {
@@ -506,7 +531,6 @@ func (sd *etcdServiceDiscovery) Init() error {
 				return
 			case <-syncServersTicker.C:
 				sd.checkOwners()
-				sd.retryReleases()
 				err := sd.SyncServers(false)
 				if err != nil {
 					logger.Log.Errorf("error resyncing servers: %s", err.Error())
@@ -745,7 +769,9 @@ func (sd *etcdServiceDiscovery) syncSnapshot(parent context.Context, firstSync b
 
 // BeforeShutdown executes before shutting down and will remove the server from the list
 func (sd *etcdServiceDiscovery) BeforeShutdown() {
-	sd.revoke()
+	if err := sd.revoke(); err != nil {
+		logger.Log.Warnf("lease revoke failed, verify TTL expiry: %v", err)
+	}
 	time.Sleep(sd.shutdownDelay) // Sleep for a short while to ensure shutdown has propagated
 }
 
@@ -778,7 +804,7 @@ func (sd *etcdServiceDiscovery) revoke() error {
 		if sd.cli == nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), sd.revokeTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), min(sd.revokeTimeout, sd.etcdDialTimeout))
 		defer cancel()
 		_, err = sd.cli.Revoke(ctx, sd.lease())
 	})
@@ -897,21 +923,26 @@ func (sd *etcdServiceDiscovery) ClaimSession(parent context.Context, kind, uid, 
 	}
 	key := "session-owners/" + kind + "/" + uid
 	// 将未确认写入与后续同网关的绑定区分开。过期请求不得覆盖已经更新的版本。
-	before, err := sd.cli.Get(ctx, key)
+	before, err := sd.readOwner(ctx, key)
 	if err != nil {
 		return 0, err
 	}
 	token := fid + "\x00" + uuid.NewString()
-	res, err := sd.cli.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "<", before.Header.Revision+1)).Then(clientv3.OpPut(key, token, clientv3.WithLease(lease))).Commit()
+	writeCtx, finish := context.WithTimeout(ctx, sd.etcdDialTimeout*2/3)
+	defer finish()
+	res, err := sd.cli.Txn(writeCtx).If(clientv3.Compare(clientv3.ModRevision(key), "<", before.Header.Revision+1)).Then(clientv3.OpPut(key, token, clientv3.WithLease(lease))).Commit()
 	if err != nil {
+		// 超时并不等于未执行。绝不重放写操作，仅允许原令牌证明已提交。
+		confirmed, e := sd.readOwner(ctx, key)
+		if e == nil && len(confirmed.Kvs) == 1 && string(confirmed.Kvs[0].Value) == token && sd.LeaseReady() && sd.lease() == lease {
+			return confirmed.Kvs[0].ModRevision, nil
+		}
 		sd.uncertain.Store(token, key)
+		sd.wakeRelease()
 		return 0, err
 	}
 	if !res.Succeeded {
 		return 0, errors.New("concurrent session claim")
-	}
-	if err != nil {
-		return 0, err
 	}
 	if !sd.LeaseReady() || sd.lease() != lease {
 		sd.deferRelease("session-owners/"+kind+"/"+uid, res.Header.Revision)
@@ -920,9 +951,12 @@ func (sd *etcdServiceDiscovery) ClaimSession(parent context.Context, kind, uid, 
 	return res.Header.Revision, nil
 }
 func (sd *etcdServiceDiscovery) SessionOwner(kind, uid string) (string, int64, error) {
-	ctx, cancel := context.WithTimeout(sd.lifetime(), sd.etcdDialTimeout)
+	return sd.SessionOwnerContext(sd.lifetime(), kind, uid)
+}
+func (sd *etcdServiceDiscovery) SessionOwnerContext(parent context.Context, kind, uid string) (string, int64, error) {
+	ctx, cancel := context.WithTimeout(parent, sd.etcdDialTimeout)
 	defer cancel()
-	res, err := sd.cli.Get(ctx, "session-owners/"+kind+"/"+uid)
+	res, err := sd.readOwner(ctx, "session-owners/"+kind+"/"+uid)
 	if err != nil || len(res.Kvs) == 0 {
 		return "", 0, err
 	}
@@ -972,44 +1006,6 @@ func (sd *etcdServiceDiscovery) retryReleases() {
 		}
 		return ctx.Err() == nil
 	})
-}
-
-// TCP 仍连通的暂停成员也可能阻塞保活。并行探测，保留可服务端点并在恢复后重新加入。
-func (sd *etcdServiceDiscovery) watchEndpoints() {
-	period := sd.etcdDialTimeout / 2
-	if period <= 0 {
-		return
-	}
-	ticker := time.NewTicker(period)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-sd.lifetime().Done():
-			return
-		case <-ticker.C:
-		}
-		ctx, cancel := context.WithTimeout(sd.lifetime(), period)
-		ok := make([]bool, len(sd.etcdEndpoints))
-		var jobs taskGroup
-		for i, ep := range sd.etcdEndpoints {
-			jobs.start(func() {
-				status, err := sd.cli.Status(ctx, ep)
-				ok[i] = err == nil && status != nil && status.Leader != 0
-			})
-		}
-		jobs.Wait()
-		cancel()
-		active := make([]string, 0, len(ok))
-		for i, valid := range ok {
-			if valid {
-				active = append(active, sd.etcdEndpoints[i])
-			}
-		}
-		if len(active) > 0 && !slices.Equal(active, sd.cli.Endpoints()) && sd.lifetime().Err() == nil {
-			sd.cli.SetEndpoints(active...)
-			logger.Log.Warnf("etcd endpoints available %d/%d", len(active), len(ok))
-		}
-	}
 }
 
 // 延迟到达的旧连接清理不能覆盖更高版本。
