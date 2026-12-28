@@ -23,16 +23,18 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/topfreegames/pitaya/v2/config"
 	"github.com/topfreegames/pitaya/v2/constants"
 	"github.com/topfreegames/pitaya/v2/logger"
 	"github.com/topfreegames/pitaya/v2/util"
-	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+
 	logutil "go.etcd.io/etcd/client/pkg/v3/logutil"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/namespace"
@@ -40,6 +42,17 @@ import (
 )
 
 type etcdServiceDiscovery struct {
+	lifecycle              sync.Once
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	stopOnce               sync.Once
+	revokeOnce             sync.Once
+	leaseMu                sync.RWMutex
+	syncMu                 sync.Mutex
+	revision               int64
+	listenerMu             sync.RWMutex
+	workers                taskGroup
+	ownsClient             bool
 	cli                    *clientv3.Client
 	syncServersInterval    time.Duration
 	heartbeatTTL           time.Duration
@@ -54,7 +67,7 @@ type etcdServiceDiscovery struct {
 	etcdPass               string
 	etcdPrefix             string
 	etcdDialTimeout        time.Duration
-	running                bool
+	running                atomic.Bool
 	server                 *Server
 	stopChan               chan bool
 	stopLeaseChan          chan bool
@@ -68,7 +81,6 @@ type etcdServiceDiscovery struct {
 	appDieChan             chan bool
 	serverTypesBlacklist   []string
 	syncServersParallelism int
-	syncServersRunning     chan bool
 }
 
 // NewEtcdServiceDiscovery ctor
@@ -83,15 +95,13 @@ func NewEtcdServiceDiscovery(
 		client = cli[0]
 	}
 	sd := &etcdServiceDiscovery{
-		running:            false,
-		server:             server,
-		serverMapByType:    make(map[string]map[string]*Server),
-		listeners:          make([]SDListener, 0),
-		stopChan:           make(chan bool),
-		stopLeaseChan:      make(chan bool),
-		appDieChan:         appDieChan,
-		cli:                client,
-		syncServersRunning: make(chan bool),
+		server:          server,
+		serverMapByType: make(map[string]map[string]*Server),
+		listeners:       make([]SDListener, 0),
+		stopChan:        make(chan bool),
+		stopLeaseChan:   make(chan bool),
+		appDieChan:      appDieChan,
+		cli:             client,
 	}
 
 	sd.configure(config)
@@ -117,6 +127,15 @@ func (sd *etcdServiceDiscovery) configure(config config.EtcdServiceDiscoveryConf
 	sd.syncServersParallelism = config.SyncServers.Parallelism
 }
 
+func (sd *etcdServiceDiscovery) lifetime() context.Context {
+	sd.lifecycle.Do(func() { sd.ctx, sd.cancel = context.WithCancel(context.Background()) })
+	return sd.ctx
+}
+func (sd *etcdServiceDiscovery) lease() clientv3.LeaseID {
+	sd.leaseMu.RLock()
+	defer sd.leaseMu.RUnlock()
+	return sd.leaseID
+}
 func (sd *etcdServiceDiscovery) watchLeaseChan(c <-chan *clientv3.LeaseKeepAliveResponse) {
 	failedGrantLeaseAttempts := 0
 	for {
@@ -128,7 +147,11 @@ func (sd *etcdServiceDiscovery) watchLeaseChan(c <-chan *clientv3.LeaseKeepAlive
 		case leaseKeepAliveResponse, ok := <-c:
 			if !ok {
 				logger.Log.Error("ETCD lease KeepAlive died, retrying in 10 seconds")
-				time.Sleep(10000 * time.Millisecond)
+				select {
+				case <-sd.lifetime().Done():
+					return
+				case <-time.After(sd.grantLeaseInterval):
+				}
 			}
 			if leaseKeepAliveResponse != nil {
 				if sd.logHeartbeat {
@@ -139,25 +162,43 @@ func (sd *etcdServiceDiscovery) watchLeaseChan(c <-chan *clientv3.LeaseKeepAlive
 			}
 			logger.Log.Warn("sd: error renewing etcd lease, reconfiguring")
 			for {
+				if sd.lifetime().Err() != nil {
+					return
+				}
 				err := sd.renewLease()
+				if sd.lifetime().Err() != nil {
+					return
+				}
 				if err != nil {
 					failedGrantLeaseAttempts = failedGrantLeaseAttempts + 1
 					if err == constants.ErrEtcdGrantLeaseTimeout {
 						logger.Log.Warn("sd: timed out trying to grant etcd lease")
 						if sd.appDieChan != nil {
-							sd.appDieChan <- true
+							select {
+							case sd.appDieChan <- true:
+							case <-sd.lifetime().Done():
+							default:
+							}
 						}
 						return
 					}
 					if failedGrantLeaseAttempts >= sd.grantLeaseMaxRetries {
 						logger.Log.Warn("sd: exceeded max attempts to renew etcd lease")
 						if sd.appDieChan != nil {
-							sd.appDieChan <- true
+							select {
+							case sd.appDieChan <- true:
+							case <-sd.lifetime().Done():
+							default:
+							}
 						}
 						return
 					}
 					logger.Log.Warnf("sd: error granting etcd lease, will retry in %d seconds", uint64(sd.grantLeaseInterval.Seconds()))
-					time.Sleep(sd.grantLeaseInterval)
+					select {
+					case <-sd.lifetime().Done():
+						return
+					case <-time.After(sd.grantLeaseInterval):
+					}
 					continue
 				}
 				return
@@ -168,69 +209,91 @@ func (sd *etcdServiceDiscovery) watchLeaseChan(c <-chan *clientv3.LeaseKeepAlive
 
 // renewLease reestablishes connection with etcd
 func (sd *etcdServiceDiscovery) renewLease() error {
-	c := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(sd.lifetime(), sd.grantLeaseTimeout)
+	defer cancel()
+	result := make(chan error, 1)
 	go func() {
-		defer close(c)
-		logger.Log.Infof("waiting for etcd lease")
-		err := sd.grantLease()
-		if err != nil {
-			c <- err
-			return
+		err := sd.grant(ctx)
+		if err == nil && ctx.Err() == nil {
+			err = sd.register(ctx, sd.server)
 		}
-		err = sd.bootstrapServer(sd.server)
-		c <- err
+		result <- err
 	}()
 	select {
-	case err := <-c:
+	case err := <-result:
+		if ctx.Err() == context.DeadlineExceeded {
+			return constants.ErrEtcdGrantLeaseTimeout
+		}
 		return err
-	case <-time.After(sd.grantLeaseTimeout):
+	case <-ctx.Done():
 		return constants.ErrEtcdGrantLeaseTimeout
 	}
 }
 
-func (sd *etcdServiceDiscovery) grantLease() error {
+func (sd *etcdServiceDiscovery) grantLease() error { return sd.grant(sd.lifetime()) }
+func (sd *etcdServiceDiscovery) grant(parent context.Context) error {
 	// grab lease
-	ctx, cancel := context.WithTimeout(context.Background(), sd.etcdDialTimeout)
+	ctx, cancel := context.WithTimeout(parent, sd.etcdDialTimeout)
 	defer cancel()
 	l, err := sd.cli.Grant(ctx, int64(sd.heartbeatTTL.Seconds()))
 	if err != nil {
 		return err
 	}
-	sd.leaseID = l.ID
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	logger.Log.Debugf("sd: got leaseID: %x", l.ID)
 	// this will keep alive forever, when channel c is closed
 	// it means we probably have to rebootstrap the lease
-	c, err := sd.cli.KeepAlive(context.TODO(), sd.leaseID)
+	c, err := sd.cli.KeepAlive(sd.lifetime(), l.ID)
 	if err != nil {
 		return err
 	}
 	// need to receive here as per etcd docs
-	<-c
-	go sd.watchLeaseChan(c)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case _, ok := <-c:
+		if !ok {
+			return errors.New("lease closed")
+		}
+	}
+	sd.leaseMu.Lock()
+	defer sd.leaseMu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	sd.leaseID = l.ID
+	sd.workers.start(func() { sd.watchLeaseChan(c) })
 	return nil
 }
 
 func (sd *etcdServiceDiscovery) addServerIntoEtcd(server *Server) error {
-	_, err := sd.cli.Put(
-		context.TODO(),
+	return sd.putServer(sd.lifetime(), server)
+}
+func (sd *etcdServiceDiscovery) putServer(ctx context.Context, server *Server) error {
+	_, err := sd.cli.Put(ctx,
 		getKey(server.ID, server.Type),
 		server.AsJSONString(),
-		clientv3.WithLease(sd.leaseID),
+		clientv3.WithLease(sd.lease()),
 	)
 	return err
 }
 
 func (sd *etcdServiceDiscovery) bootstrapServer(server *Server) error {
-	if err := sd.addServerIntoEtcd(server); err != nil {
+	return sd.register(sd.lifetime(), server)
+}
+func (sd *etcdServiceDiscovery) register(ctx context.Context, server *Server) error {
+	if err := sd.putServer(ctx, server); err != nil {
 		return err
 	}
-
-	sd.SyncServers(true)
-	return nil
+	return sd.syncSnapshot(ctx, true)
 }
 
 // AddListener adds a listener to etcd service discovery
 func (sd *etcdServiceDiscovery) AddListener(listener SDListener) {
+	sd.listenerMu.Lock()
+	defer sd.listenerMu.Unlock()
 	sd.listeners = append(sd.listeners, listener)
 }
 
@@ -239,7 +302,10 @@ func (sd *etcdServiceDiscovery) AfterInit() {
 }
 
 func (sd *etcdServiceDiscovery) notifyListeners(act Action, sv *Server) {
-	for _, l := range sd.listeners {
+	sd.listenerMu.RLock()
+	listeners := append([]SDListener(nil), sd.listeners...)
+	sd.listenerMu.RUnlock()
+	for _, l := range listeners {
 		if act == DEL {
 			l.RemoveServer(sv)
 		} else if act == ADD {
@@ -361,6 +427,7 @@ func (sd *etcdServiceDiscovery) InitETCDClient() error {
 		logger.Log.Errorf("error initializing etcd client: %s", err.Error())
 		return err
 	}
+	sd.ownsClient = true
 	sd.cli = cli
 
 	// namespaced etcd :)
@@ -372,7 +439,7 @@ func (sd *etcdServiceDiscovery) InitETCDClient() error {
 
 // Init starts the service discovery client
 func (sd *etcdServiceDiscovery) Init() error {
-	sd.running = true
+	sd.running.Store(true)
 	var err error
 
 	if sd.cli == nil {
@@ -385,7 +452,7 @@ func (sd *etcdServiceDiscovery) Init() error {
 		sd.cli.Watcher = namespace.NewWatcher(sd.cli.Watcher, sd.etcdPrefix)
 		sd.cli.Lease = namespace.NewLease(sd.cli.Lease, sd.etcdPrefix)
 	}
-	go sd.watchEtcdChanges()
+	sd.watchEtcdChanges()
 
 	if err = sd.bootstrap(); err != nil {
 		return err
@@ -393,9 +460,12 @@ func (sd *etcdServiceDiscovery) Init() error {
 
 	// update servers
 	syncServersTicker := time.NewTicker(sd.syncServersInterval)
-	go func() {
-		for sd.running {
+	sd.workers.start(func() {
+		defer syncServersTicker.Stop()
+		for sd.running.Load() {
 			select {
+			case <-sd.lifetime().Done():
+				return
 			case <-syncServersTicker.C:
 				err := sd.SyncServers(false)
 				if err != nil {
@@ -405,7 +475,7 @@ func (sd *etcdServiceDiscovery) Init() error {
 				return
 			}
 		}
-	}()
+	})
 
 	return nil
 }
@@ -443,6 +513,7 @@ func (sd *etcdServiceDiscovery) printServers() {
 type parallelGetterWork struct {
 	serverType string
 	serverID   string
+	ctx        context.Context
 	payload    []byte
 }
 
@@ -455,7 +526,7 @@ type parallelGetter struct {
 	workChan    chan parallelGetterWork
 }
 
-func newParallelGetter(cli *clientv3.Client, numWorkers int) parallelGetter {
+func newParallelGetter(cli *clientv3.Client, numWorkers int) *parallelGetter {
 	if numWorkers <= 0 {
 		numWorkers = 10
 	}
@@ -467,7 +538,7 @@ func newParallelGetter(cli *clientv3.Client, numWorkers int) parallelGetter {
 		result:     new([]*Server),
 	}
 	p.start()
-	return p
+	return &p
 }
 
 func (p *parallelGetter) start() {
@@ -478,7 +549,17 @@ func (p *parallelGetter) start() {
 				var sv *Server
 				var err error
 				if work.payload == nil {
-					sv, err = getServerFromEtcd(p.cli, work.serverType, work.serverID)
+					if work.ctx == nil {
+						sv, err = getServerFromEtcd(p.cli, work.serverType, work.serverID)
+					} else {
+						res, e := p.cli.Get(work.ctx, getKey(work.serverID, work.serverType))
+						err = e
+						if err == nil && len(res.Kvs) > 0 {
+							sv, err = parseServer(res.Kvs[0].Value)
+						} else if err == nil {
+							err = constants.ErrNoServersAvailableOfType
+						}
+					}
 				} else {
 					sv, err = parseServer(work.payload)
 				}
@@ -523,22 +604,34 @@ func (p *parallelGetter) addWork(serverType, serverID string) {
 
 // SyncServers gets all servers from etcd
 func (sd *etcdServiceDiscovery) SyncServers(firstSync bool) error {
-	sd.syncServersRunning <- true
-	defer func() {
-		sd.syncServersRunning <- false
-	}()
+	return sd.syncSnapshot(sd.lifetime(), firstSync)
+}
+
+// 串行应用快照和 watch，跳过已由新快照覆盖的历史事件。
+func (sd *etcdServiceDiscovery) syncSnapshot(parent context.Context, firstSync bool) error {
+	sd.syncMu.Lock()
+	defer sd.syncMu.Unlock()
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	ctx := parent
+	if sd.etcdDialTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, sd.etcdDialTimeout)
+		defer cancel()
+	}
 	start := time.Now()
 	var kvs *clientv3.GetResponse
 	var err error
 	if firstSync {
 		kvs, err = sd.cli.Get(
-			context.TODO(),
+			ctx,
 			"servers/",
 			clientv3.WithPrefix(),
 		)
 	} else {
 		kvs, err = sd.cli.Get(
-			context.TODO(),
+			ctx,
 			"servers/",
 			clientv3.WithPrefix(),
 			clientv3.WithKeysOnly(),
@@ -549,6 +642,12 @@ func (sd *etcdServiceDiscovery) SyncServers(firstSync bool) error {
 		return err
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if kvs.Header != nil && kvs.Header.Revision < sd.revision {
+		return nil
+	}
 	// delete invalid servers (local ones that are not in etcd)
 	allIds := make([]string, 0)
 
@@ -575,7 +674,8 @@ func (sd *etcdServiceDiscovery) SyncServers(firstSync bool) error {
 			if firstSync {
 				parallelGetter.addWorkWithPayload(svType, svID, kv.Value)
 			} else {
-				parallelGetter.addWork(svType, svID)
+				parallelGetter.wg.Add(1)
+				parallelGetter.workChan <- parallelGetterWork{ctx: ctx, serverType: svType, serverID: svID}
 			}
 		}
 	}
@@ -583,6 +683,12 @@ func (sd *etcdServiceDiscovery) SyncServers(firstSync bool) error {
 	// Wait until all goroutines are finished
 	servers := parallelGetter.waitAndGetResult()
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if kvs.Header != nil {
+		sd.revision = kvs.Header.Revision
+	}
 	for _, server := range servers {
 		logger.Log.Debugf("adding server %v", server)
 		sd.addServer(server)
@@ -605,28 +711,38 @@ func (sd *etcdServiceDiscovery) BeforeShutdown() {
 
 // Shutdown executes on shutdown and will clean etcd
 func (sd *etcdServiceDiscovery) Shutdown() error {
-	sd.running = false
-	close(sd.stopChan)
+	sd.stopOnce.Do(func() {
+		sd.running.Store(false)
+		sd.lifetime()
+		sd.cancel()
+		close(sd.stopChan)
+		sd.leaseMu.Lock()
+		sd.leaseMu.Unlock()
+		sd.workers.Wait()
+		if sd.ownsClient && sd.cli != nil {
+			_ = sd.cli.Close()
+		}
+	})
 	return nil
 }
 
 // revoke prevents Pitaya from crashing when etcd is not available
 func (sd *etcdServiceDiscovery) revoke() error {
-	close(sd.stopLeaseChan)
-	c := make(chan error, 1)
-	go func() {
-		if sd.cli != nil {
-			defer close(c)
-			logger.Log.Debug("waiting for etcd revoke")
-			ctx, cancel := context.WithTimeout(context.Background(), sd.revokeTimeout)
-			_, err := sd.cli.Revoke(ctx, sd.leaseID)
-			cancel()
-			c <- err
-			logger.Log.Debug("finished waiting for etcd revoke")
+	var err error
+	sd.revokeOnce.Do(func() {
+		sd.lifetime()
+		sd.cancel()
+		if sd.stopLeaseChan != nil {
+			close(sd.stopLeaseChan)
 		}
-	}()
-	err := <-c
-	return err // completed normally
+		if sd.cli == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), sd.revokeTimeout)
+		defer cancel()
+		_, err = sd.cli.Revoke(ctx, sd.lease())
+	})
+	return err
 }
 
 func (sd *etcdServiceDiscovery) addServer(sv *Server) {
@@ -646,45 +762,31 @@ func (sd *etcdServiceDiscovery) addServer(sv *Server) {
 }
 
 func (sd *etcdServiceDiscovery) watchEtcdChanges() {
-	w := sd.cli.Watch(context.Background(), "servers/", clientv3.WithPrefix())
-	failedWatchAttempts := 0
-	go func(chn clientv3.WatchChan) {
-		for sd.running {
+	ctx := sd.lifetime()
+	chn := sd.cli.Watch(ctx, "servers/", clientv3.WithPrefix())
+	sd.workers.start(func() {
+		for sd.running.Load() {
 			select {
-			// Block here if SyncServers() is running and consume the watcher channel after it's finished, to avoid conflicts
-			case syncServersState := <-sd.syncServersRunning:
-				for syncServersState {
-					syncServersState = <-sd.syncServersRunning
-				}
+			case <-ctx.Done():
+				return
 			case wResp, ok := <-chn:
-				if wResp.Err() != nil {
-					logger.Log.Warnf("etcd watcher response error: %s", wResp.Err())
-					switch wResp.Err() {
-					case rpctypes.ErrCompacted, rpctypes.ErrFutureRev:
-						logger.Log.Warn("etcd revision error, restarting watcher from current revision")
-						chn = sd.cli.Watch(context.Background(), "servers/", clientv3.WithPrefix())
-					default:
-						// For other errors, just retry after a delay
-						time.Sleep(100 * time.Millisecond)
+				if !ok || wResp.Err() != nil {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(sd.grantLeaseInterval):
+					}
+					chn = sd.cli.Watch(ctx, "servers/", clientv3.WithPrefix())
+					if err := sd.SyncServers(true); err != nil {
+						logger.Log.Warnf("watch resync: %v", err)
 					}
 					continue
 				}
-				if !ok {
-					logger.Log.Error("etcd watcher died, retrying to watch in 1 second")
-					failedWatchAttempts++
-					time.Sleep(1000 * time.Millisecond)
-					if failedWatchAttempts > 10 {
-						if err := sd.InitETCDClient(); err != nil {
-							failedWatchAttempts = 0
-							continue
-						}
-						chn = sd.cli.Watch(context.Background(), "servers/", clientv3.WithPrefix())
-						failedWatchAttempts = 0
-					}
-					continue
-				}
-				failedWatchAttempts = 0
+				sd.syncMu.Lock()
 				for _, ev := range wResp.Events {
+					if ev.Kv.ModRevision > 0 && ev.Kv.ModRevision <= sd.revision {
+						continue
+					}
 					svType, svID, err := parseEtcdKey(string(ev.Kv.Key))
 					if err != nil {
 						logger.Log.Warnf("failed to parse key from etcd: %s", ev.Kv.Key)
@@ -713,11 +815,12 @@ func (sd *etcdServiceDiscovery) watchEtcdChanges() {
 						sd.printServers()
 					}
 				}
+				sd.syncMu.Unlock()
 			case <-sd.stopChan:
 				return
 			}
 		}
-	}(w)
+	})
 }
 
 func (sd *etcdServiceDiscovery) isServerTypeBlacklisted(svType string) bool {
@@ -739,4 +842,35 @@ func (sd *etcdServiceDiscovery) IsConnected(ctx context.Context) bool {
 
 	_, err := sd.cli.Get(checkCtx, "health-check", clientv3.WithLimit(1))
 	return err == nil
+}
+
+// 复用服务发现的命名空间和租约，ModRevision 区分同一网关的多次登录。
+func (sd *etcdServiceDiscovery) ClaimSession(parent context.Context, kind, uid, fid string) (int64, error) {
+	ctx, cancel := context.WithTimeout(parent, sd.etcdDialTimeout)
+	defer cancel()
+	lease := sd.lease()
+	if lease == 0 || sd.lifetime().Err() != nil {
+		return 0, errors.New("session ownership unavailable")
+	}
+	res, err := sd.cli.Put(ctx, "session-owners/"+kind+"/"+uid, fid, clientv3.WithLease(lease))
+	if err != nil {
+		return 0, err
+	}
+	return res.Header.Revision, nil
+}
+func (sd *etcdServiceDiscovery) SessionOwner(kind, uid string) (string, int64, error) {
+	ctx, cancel := context.WithTimeout(sd.lifetime(), sd.etcdDialTimeout)
+	defer cancel()
+	res, err := sd.cli.Get(ctx, "session-owners/"+kind+"/"+uid)
+	if err != nil || len(res.Kvs) == 0 {
+		return "", 0, err
+	}
+	return string(res.Kvs[0].Value), res.Kvs[0].ModRevision, nil
+}
+func (sd *etcdServiceDiscovery) ReleaseSession(kind, uid string, rev int64) error {
+	ctx, cancel := context.WithTimeout(sd.lifetime(), sd.etcdDialTimeout)
+	defer cancel()
+	key := "session-owners/" + kind + "/" + uid
+	_, err := sd.cli.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key), "=", rev)).Then(clientv3.OpDelete(key)).Commit()
+	return err
 }

@@ -1,9 +1,11 @@
 package message
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/topfreegames/pitaya/v2/util/compression"
 	"path/filepath"
 	"testing"
 
@@ -62,7 +64,8 @@ var encodeTables = map[string]struct {
 func TestEncode(t *testing.T) {
 	for name, table := range encodeTables {
 		t.Run(name, func(t *testing.T) {
-			message := table.message
+			fixture := *table.message
+			message := &fixture
 			SetDictionary(table.routes)
 
 			messageEncoder := NewMessagesEncoder(table.gzip == 0x10)
@@ -78,7 +81,23 @@ func TestEncode(t *testing.T) {
 
 			if err == nil {
 				assert.Equal(t, table.gzip, expected[0]&gzipMask)
-				assert.Equal(t, expected, result)
+				if table.gzip != 0 {
+					// 不同 Go 工具链可产生不同的 DEFLATE 字节，保留压缩标志及完整解码结果的断言。
+					compressed, zipErr := compression.DeflateData(table.message.Data)
+					assert.NoError(t, zipErr)
+					flag := expected[0] &^ byte(gzipMask)
+					if len(compressed) < len(table.message.Data) {
+						flag |= gzipMask
+					}
+					assert.Equal(t, []byte{flag, expected[1]}, result[:2])
+					want, e1 := Decode(expected)
+					got, e2 := Decode(result)
+					assert.NoError(t, e1)
+					assert.NoError(t, e2)
+					assert.Equal(t, want, got)
+				} else {
+					assert.Equal(t, expected, result)
+				}
 			} else {
 				assert.Nil(t, result)
 			}
@@ -208,4 +227,16 @@ func TestGetDictionary(t *testing.T) {
 
 	// make sure we're copying the routes maps
 	assert.NotEqual(t, fmt.Sprintf("%p", routes), fmt.Sprintf("%p", dict))
+}
+
+func TestAuditCompressiblePayload(t *testing.T) {
+	data := bytes.Repeat([]byte("room"), 1024)
+	encoded, err := NewMessagesEncoder(true).Encode(&Message{Type: Response, Data: data})
+	if err != nil || len(encoded) < 2 || encoded[0]&gzipMask == 0 {
+		t.Fatalf("missing compression: %v", err)
+	}
+	msg, err := Decode(encoded)
+	if err != nil || !bytes.Equal(msg.Data, data) {
+		t.Fatalf("payload changed: %v", err)
+	}
 }

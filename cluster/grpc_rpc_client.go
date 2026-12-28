@@ -78,6 +78,7 @@ func NewGRPCClient(
 }
 
 type grpcClient struct {
+	retired   bool
 	address   string
 	cli       protos.PitayaClient
 	conn      *grpc.ClientConn
@@ -279,6 +280,12 @@ func (gs *GRPCClient) BeforeShutdown() {}
 
 // Shutdown stops grpc rpc server
 func (gs *GRPCClient) Shutdown() error {
+	gs.clientMap.Range(func(k, v any) bool {
+		if gs.clientMap.CompareAndDelete(k, v) {
+			v.(*grpcClient).disconnect()
+		}
+		return true
+	})
 	return nil
 }
 
@@ -314,6 +321,9 @@ func (gs *GRPCClient) getServerHost(sv *Server) (host, portKey string) {
 func (gc *grpcClient) connect() error {
 	gc.lock.Lock()
 	defer gc.lock.Unlock()
+	if gc.retired {
+		return grpc.ErrClientConnClosing
+	}
 	if gc.connected {
 		return nil
 	}
@@ -333,7 +343,9 @@ func (gc *grpcClient) connect() error {
 }
 
 func (gc *grpcClient) disconnect() {
+
 	gc.lock.Lock()
+	gc.retired = true
 	if gc.connected {
 		gc.conn.Close()
 		gc.connected = false
@@ -342,40 +354,49 @@ func (gc *grpcClient) disconnect() {
 }
 
 func (gc *grpcClient) pushToUser(ctx context.Context, push *protos.Push) error {
-	if !gc.connected {
-		if err := gc.connect(); err != nil {
-			return err
-		}
+	client, connErr := gc.current()
+	if connErr != nil {
+		return connErr
 	}
-	_, err := gc.cli.PushToUser(ctx, push)
+	_, err := client.PushToUser(ctx, push)
 	return err
 }
 
 func (gc *grpcClient) call(ctx context.Context, req *protos.Request) (*protos.Response, error) {
-	if !gc.connected {
-		if err := gc.connect(); err != nil {
-			return nil, err
-		}
+	client, connErr := gc.current()
+	if connErr != nil {
+		return nil, connErr
 	}
-	return gc.cli.Call(ctx, req)
+	return client.Call(ctx, req)
 }
 
 func (gc *grpcClient) sessionBindRemote(ctx context.Context, req *protos.BindMsg) error {
-	if !gc.connected {
-		if err := gc.connect(); err != nil {
-			return err
-		}
+	client, connErr := gc.current()
+	if connErr != nil {
+		return connErr
 	}
-	_, err := gc.cli.SessionBindRemote(ctx, req)
+	_, err := client.SessionBindRemote(ctx, req)
 	return err
 }
 
 func (gc *grpcClient) sendKick(ctx context.Context, req *protos.KickMsg) error {
-	if !gc.connected {
-		if err := gc.connect(); err != nil {
-			return err
-		}
+	client, connErr := gc.current()
+	if connErr != nil {
+		return connErr
 	}
-	_, err := gc.cli.KickUser(ctx, req)
+	_, err := client.KickUser(ctx, req)
 	return err
+}
+
+// RPC 调用使用同一代客户端，退役的节点不能再次拨号。
+func (gc *grpcClient) current() (protos.PitayaClient, error) {
+	if err := gc.connect(); err != nil {
+		return nil, err
+	}
+	gc.lock.Lock()
+	defer gc.lock.Unlock()
+	if gc.retired {
+		return nil, grpc.ErrClientConnClosing
+	}
+	return gc.cli, nil
 }

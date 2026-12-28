@@ -22,7 +22,8 @@ package cluster
 
 import (
 	"fmt"
-	"os"
+	"sync"
+
 	"time"
 
 	nats "github.com/nats-io/nats.go"
@@ -111,7 +112,7 @@ func replaceNatsConnection(
 }
 
 func setupNatsConn(connectString string, appDieChan chan bool, lameDuckReplacement func() error, options ...nats.Option) (*nats.Conn, error) {
-	connectedCh := make(chan bool)
+	connectedCh := make(chan bool, 1)
 	initialConnectErrorCh := make(chan error)
 	natsOptions := append(
 		options,
@@ -145,29 +146,12 @@ func setupNatsConn(connectString string, appDieChan chan bool, lameDuckReplaceme
 			}
 
 			if appDieChan != nil {
+				// 故障通道由 Builder 独立持有，应用退出不会关闭它。
 				select {
 				case appDieChan <- true:
-					return
-				case initialConnectErrorCh <- nc.LastError():
-					logger.Log.Warnf("appDieChan not ready, sending error in initialConnectCh")
-					return
 				default:
-					logger.Log.Warnf("no termination channel available, sending termination signal to app")
-
-					p, err := os.FindProcess(os.Getpid())
-					if err != nil {
-						logger.Log.Errorf("could not find current process: %v", err)
-						os.Exit(1)
-					}
-
-					// On Windows, Signal() with Interrupt works
-					// On Unix-like systems, this is equivalent to SIGINT
-					err = p.Signal(os.Interrupt)
-					if err != nil {
-						logger.Log.Errorf("could not send interrupt signal to the application: %v", err)
-						os.Exit(1)
-					}
 				}
+				return
 			} else if !wasConnected {
 				// If no appDieChan and connection was never established, try initialConnectErrorCh again
 				select {
@@ -239,3 +223,8 @@ func setupNatsConn(connectString string, appDieChan chan bool, lameDuckReplaceme
 		return nil, fmt.Errorf("timeout setting up nats connection")
 	}
 }
+
+// taskGroup 兼容两个 v2 分支的最低 Go 版本，启动和退出由组件生命周期串行控制。
+type taskGroup struct{ sync.WaitGroup }
+
+func (g *taskGroup) start(fn func()) { g.Add(1); go func() { defer g.Done(); fn() }() }

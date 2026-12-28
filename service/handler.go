@@ -61,6 +61,7 @@ var (
 type (
 	// HandlerService service
 	HandlerService struct {
+		done <-chan bool
 		baseService
 		chLocalProcess   chan unhandledMessage // channel of messages that will be processed locally
 		chRemoteProcess  chan unhandledMessage // channel of messages that will be processed remotely
@@ -116,6 +117,7 @@ func NewHandlerService(
 }
 
 // Dispatch message to corresponding logic handler
+func (h *HandlerService) SetShutdown(done <-chan bool) { h.done = done }
 func (h *HandlerService) Dispatch(thread int) {
 	// TODO: This timer is being stopped multiple times, it probably doesn't need to be stopped here
 	defer timer.GlobalTicker.Stop()
@@ -123,6 +125,8 @@ func (h *HandlerService) Dispatch(thread int) {
 	for {
 		// Calls to remote servers block calls to local server
 		select {
+		case <-h.done:
+			return
 		case lm := <-h.chLocalProcess:
 			metrics.ReportMessageProcessDelayFromCtx(lm.ctx, h.metricsReporters, "local")
 			h.localProcess(lm.ctx, lm.agent, lm.route, lm.msg)
@@ -167,6 +171,12 @@ func (h *HandlerService) Register(comp component.Component, opts []component.Opt
 func (h *HandlerService) Handle(conn acceptor.PlayerConn) {
 	// create a client agent and startup write goroutine
 	a := h.agentFactory.CreateAgent(conn)
+	select {
+	case <-h.done:
+		a.GetSession().Close()
+		return
+	default:
+	}
 
 	// startup agent goroutine
 	go a.Handle()
@@ -326,10 +336,18 @@ func (h *HandlerService) processMessage(a agent.Agent, msg *message.Message) {
 		msg:   msg,
 	}
 	if r.SvType == h.server.Type {
-		h.chLocalProcess <- message
+		select {
+		case <-h.done:
+			return
+		case h.chLocalProcess <- message:
+		}
 	} else {
 		if h.remoteService != nil {
-			h.chRemoteProcess <- message
+			select {
+			case <-h.done:
+				return
+			case h.chRemoteProcess <- message:
+			}
 		} else {
 			logger.Log.Warnf("request made to another server type but no remoteService running")
 		}

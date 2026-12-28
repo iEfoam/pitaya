@@ -23,9 +23,12 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +42,9 @@ import (
 )
 
 type sessionPoolImpl struct {
+	callbacks sync.RWMutex
+	pending   sync.Map
+
 	sessionBindCallbacks []func(ctx context.Context, s Session) error
 	afterBindCallbacks   []func(ctx context.Context, s Session) error
 	handshakeValidators  map[string]func(data *HandshakeData) error
@@ -85,6 +91,11 @@ type HandshakeData struct {
 }
 
 type sessionImpl struct {
+	// 生命周期与数据锁分离，调用用户回调时不持锁。
+	life                sync.RWMutex
+	closed              bool
+	binding             bool
+	releases            []func()
 	sync.RWMutex                                              // protect data
 	id                  int64                                 // session global unique id
 	uid                 string                                // binding user id
@@ -193,12 +204,13 @@ func (pool *sessionPoolImpl) NewSession(entity networkentity.NetworkEntity, fron
 		pool:                pool,
 		requestsInFlight:    ReqInFlight{m: make(map[string]string)},
 	}
-	if frontend {
-		pool.sessionsByID.Store(s.id, s)
-		atomic.AddInt64(&pool.SessionCount, 1)
-	}
 	if len(UID) > 0 {
 		s.uid = UID[0]
+	}
+	if frontend {
+		atomic.AddInt64(&pool.SessionCount, 1)
+		pool.sessionsByID.Store(s.id, s)
+
 	}
 	return s
 }
@@ -219,7 +231,9 @@ func (pool *sessionPoolImpl) GetSessionCount() int64 {
 }
 
 func (pool *sessionPoolImpl) GetSessionCloseCallbacks() []func(s Session) {
-	return pool.SessionCloseCallbacks
+	pool.callbacks.RLock()
+	defer pool.callbacks.RUnlock()
+	return slices.Clone(pool.SessionCloseCallbacks)
 }
 
 // GetSessionByUID return a session bound to an user id
@@ -243,6 +257,9 @@ func (pool *sessionPoolImpl) GetSessionByID(id int64) Session {
 // OnSessionBind adds a method to be called when a session is bound
 // same function cannot be added twice!
 func (pool *sessionPoolImpl) OnSessionBind(f func(ctx context.Context, s Session) error) {
+	pool.callbacks.Lock()
+	defer pool.callbacks.Unlock()
+
 	// Prevents the same function to be added twice in onSessionBind
 	sf1 := reflect.ValueOf(f)
 	for _, fun := range pool.sessionBindCallbacks {
@@ -256,6 +273,9 @@ func (pool *sessionPoolImpl) OnSessionBind(f func(ctx context.Context, s Session
 
 // OnAfterSessionBind adds a method to be called when session is bound and after all sessionBind callbacks
 func (pool *sessionPoolImpl) OnAfterSessionBind(f func(ctx context.Context, s Session) error) {
+	pool.callbacks.Lock()
+	defer pool.callbacks.Unlock()
+
 	// Prevents the same function to be added twice in onSessionBind
 	sf1 := reflect.ValueOf(f)
 	for _, fun := range pool.afterBindCallbacks {
@@ -269,6 +289,9 @@ func (pool *sessionPoolImpl) OnAfterSessionBind(f func(ctx context.Context, s Se
 
 // OnSessionClose adds a method that will be called when every session closes
 func (pool *sessionPoolImpl) OnSessionClose(f func(s Session)) {
+	pool.callbacks.Lock()
+	defer pool.callbacks.Unlock()
+
 	sf1 := reflect.ValueOf(f)
 	for _, fun := range pool.SessionCloseCallbacks {
 		sf2 := reflect.ValueOf(fun)
@@ -280,19 +303,22 @@ func (pool *sessionPoolImpl) OnSessionClose(f func(s Session)) {
 }
 
 // CloseAll calls Close on all sessions
-func (pool *sessionPoolImpl) CloseAll() {
+func (pool *sessionPoolImpl) CloseAll() { pool.CloseAllContext(context.Background()) }
+
+// CloseAllContext 共享停服截止时间，逐轮处理所有会话。
+func (pool *sessionPoolImpl) CloseAllContext(ctx context.Context) {
+
 	logger.Log.Infof("closing all sessions, %d sessions", pool.GetSessionCount())
 	for pool.GetSessionCount() > 0 {
 		pool.sessionsByID.Range(func(_, value interface{}) bool {
 			s := value.(Session)
-			if s.HasRequestsInFlight() {
+			if ctx.Err() == nil && s.HasRequestsInFlight() {
 				reqsInFlight := s.GetRequestsInFlight()
-				reqsInFlight.mu.RLock()
+
 				for _, route := range reqsInFlight.m {
 					logger.Log.Debugf("Session for user %s is waiting on a response for route %s from a remote server. Delaying session close.", s.UID(), route)
 				}
-				reqsInFlight.mu.RUnlock()
-				return false
+				return true
 			} else {
 				s.Close()
 				return true
@@ -300,7 +326,10 @@ func (pool *sessionPoolImpl) CloseAll() {
 		})
 		logger.Log.Debugf("%d sessions remaining", pool.GetSessionCount())
 		if pool.GetSessionCount() > 0 {
-			time.Sleep(100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
 		}
 	}
 	logger.Log.Info("finished closing sessions")
@@ -338,32 +367,54 @@ func (s *sessionImpl) updateEncodedData() error {
 
 // GetOnCloseCallbacks ...
 func (s *sessionImpl) GetOnCloseCallbacks() []func() {
-	return s.OnCloseCallbacks
+	s.life.RLock()
+	defer s.life.RUnlock()
+	return slices.Clone(s.OnCloseCallbacks)
 }
 
 // GetIsFrontend ...
 func (s *sessionImpl) GetIsFrontend() bool {
+	s.life.RLock()
+	defer s.life.RUnlock()
 	return s.IsFrontend
 }
 
 // GetSubscriptions ...
 func (s *sessionImpl) GetSubscriptions() []*nats.Subscription {
-	return s.Subscriptions
+	s.life.RLock()
+	defer s.life.RUnlock()
+	return slices.Clone(s.Subscriptions)
 }
 
 // SetOnCloseCallbacks ...
 func (s *sessionImpl) SetOnCloseCallbacks(callbacks []func()) {
-	s.OnCloseCallbacks = callbacks
+	s.life.Lock()
+	defer s.life.Unlock()
+	s.OnCloseCallbacks = slices.Clone(callbacks)
 }
 
 // SetIsFrontend ...
 func (s *sessionImpl) SetIsFrontend(isFrontend bool) {
+	s.life.Lock()
+	defer s.life.Unlock()
 	s.IsFrontend = isFrontend
 }
 
 // SetSubscriptions ...
 func (s *sessionImpl) SetSubscriptions(subscriptions []*nats.Subscription) {
-	s.Subscriptions = subscriptions
+	s.life.Lock()
+	old := s.Subscriptions
+	if s.closed {
+		old = subscriptions
+	} else {
+		s.Subscriptions = slices.Clone(subscriptions)
+	}
+	s.life.Unlock()
+	for _, sub := range old {
+		if sub != nil && !slices.Contains(s.GetSubscriptions(), sub) {
+			_ = sub.Drain()
+		}
+	}
 }
 
 // Push message to client
@@ -384,6 +435,8 @@ func (s *sessionImpl) ID() int64 {
 
 // UID returns uid that bind to current session
 func (s *sessionImpl) UID() string {
+	s.life.RLock()
+	defer s.life.RUnlock()
 	return s.uid
 }
 
@@ -392,7 +445,7 @@ func (s *sessionImpl) GetData() map[string]interface{} {
 	s.RLock()
 	defer s.RUnlock()
 
-	return s.data
+	return maps.Clone(s.data)
 }
 
 // SetData sets the whole session data
@@ -400,13 +453,18 @@ func (s *sessionImpl) SetData(data map[string]interface{}) error {
 	s.Lock()
 	defer s.Unlock()
 
-	s.data = data
+	s.data = maps.Clone(data)
+	if s.data == nil {
+		s.data = make(map[string]interface{})
+	}
 	return s.updateEncodedData()
 }
 
 // GetDataEncoded returns the session data as an encoded value
 func (s *sessionImpl) GetDataEncoded() []byte {
-	return s.encodedData
+	s.RLock()
+	defer s.RUnlock()
+	return slices.Clone(s.encodedData)
 }
 
 // SetDataEncoded sets the whole session data from an encoded value
@@ -433,49 +491,80 @@ func (s *sessionImpl) Bind(ctx context.Context, uid string) error {
 	if uid == "" {
 		return constants.ErrIllegalUID
 	}
-
-	if s.UID() != "" {
+	s.life.Lock()
+	if s.closed || s.binding || s.uid != "" {
+		s.life.Unlock()
 		return constants.ErrSessionAlreadyBound
 	}
-
+	front := s.IsFrontend
+	if front {
+		if _, busy := s.pool.pending.LoadOrStore(uid, s); busy {
+			s.life.Unlock()
+			return constants.ErrSessionAlreadyBound
+		}
+		defer s.pool.pending.CompareAndDelete(uid, s)
+	}
+	s.binding = true
 	s.uid = uid
-	for _, cb := range s.pool.sessionBindCallbacks {
-		err := cb(ctx, s)
-		if err != nil {
+	s.life.Unlock()
+	committed := false
+	defer func() {
+		s.life.Lock()
+		s.binding = false
+		var cleanup []func()
+		if !committed && !s.closed {
 			s.uid = ""
+			cleanup = s.releases
+			s.releases = nil
+		}
+		s.life.Unlock()
+		if !committed {
+			s.SetSubscriptions(nil)
+			for _, release := range cleanup {
+				release()
+			}
+		}
+	}()
+	s.pool.callbacks.RLock()
+	before, after := slices.Clone(s.pool.sessionBindCallbacks), slices.Clone(s.pool.afterBindCallbacks)
+	s.pool.callbacks.RUnlock()
+	for _, cb := range before {
+		if err := cb(ctx, s); err != nil {
 			return err
 		}
 	}
-
-	// if code running on frontend server
-	if s.IsFrontend {
-		// If a session with the same UID already exists in this frontend server, close it
-		if val, ok := s.pool.sessionsByUID.Load(uid); ok {
-			val.(Session).Close()
-		}
-		s.pool.sessionsByUID.Store(uid, s)
-	} else {
-		// If frontentID is set this means it is a remote call and the current server
-		// is not the frontend server that received the user request
-		err := s.bindInFront(ctx)
-		if err != nil {
-			logger.Log.Error("error while trying to push session to front: ", err)
-			s.uid = ""
+	if !front {
+		if err := s.bindInFront(ctx); err != nil {
 			return err
 		}
 	}
-
-	// invoke after callbacks on session bound
-	for _, cb := range s.pool.afterBindCallbacks {
-		err := cb(ctx, s)
-		if err != nil {
-			s.uid = ""
+	for _, cb := range after {
+		if s.isClosed() {
+			return errors.New("session closed during bind")
+		}
+		if err := cb(ctx, s); err != nil {
 			return err
 		}
 	}
-
+	// 索引只发布完整绑定，旧连接的关闭在释放锁之后执行。
+	s.life.Lock()
+	if s.closed || s.uid != uid {
+		s.life.Unlock()
+		return errors.New("session closed during bind")
+	}
+	var old any
+	if front {
+		old, _ = s.pool.sessionsByUID.Swap(uid, s)
+	}
+	committed = true
+	s.life.Unlock()
+	if old != nil && old != s {
+		old.(Session).Close()
+	}
 	return nil
 }
+
+func (s *sessionImpl) isClosed() bool { s.life.RLock(); defer s.life.RUnlock(); return s.closed }
 
 // Kick kicks the user
 func (s *sessionImpl) Kick(ctx context.Context) error {
@@ -491,6 +580,12 @@ func (s *sessionImpl) Kick(ctx context.Context) error {
 // OnClose adds the function it receives to the callbacks that will be called
 // when the session is closed
 func (s *sessionImpl) OnClose(c func()) error {
+	s.life.Lock()
+	defer s.life.Unlock()
+	if s.closed {
+		return errors.New("session closed")
+	}
+
 	if !s.IsFrontend {
 		return constants.ErrOnCloseBackend
 	}
@@ -501,28 +596,34 @@ func (s *sessionImpl) OnClose(c func()) error {
 // Close terminates current session, session related data will not be released,
 // all related data should be cleared explicitly in Session closed callback
 func (s *sessionImpl) Close() {
+	s.life.Lock()
+	if s.closed {
+		s.life.Unlock()
+		return
+	}
+	s.closed = true
+	cleanup := s.releases
+	s.releases = nil
+	uid, subs := s.uid, s.Subscriptions
+	s.Subscriptions = nil
+	if uid != "" {
+		s.pool.sessionsByUID.CompareAndDelete(uid, s)
+	}
+	s.life.Unlock()
 	if _, ok := s.pool.sessionsByID.LoadAndDelete(s.ID()); ok {
 		atomic.AddInt64(&s.pool.SessionCount, -1)
 	}
-	// Only remove session by UID if the session ID matches the one being closed. This avoids problems with removing a valid session after the user has already reconnected before this session's heartbeat times out
-	if val, ok := s.pool.sessionsByUID.Load(s.UID()); ok {
-		if (val.(Session)).ID() == s.ID() {
-			s.pool.sessionsByUID.Delete(s.UID())
+	for _, sub := range subs {
+		if sub != nil {
+			_ = sub.Drain()
 		}
 	}
-	// TODO: this logic should be moved to nats rpc server
-	if s.IsFrontend && s.Subscriptions != nil && len(s.Subscriptions) > 0 {
-		// if the user is bound to an userid and nats rpc server is being used we need to unsubscribe
-		for _, sub := range s.Subscriptions {
-			err := sub.Drain()
-			if err != nil {
-				logger.Log.Errorf("error unsubscribing to user's messages channel: %s, this can cause performance and leak issues", err.Error())
-			} else {
-				logger.Log.Debugf("successfully unsubscribed to user's %s messages channel", s.UID())
-			}
-		}
+	for _, release := range cleanup {
+		release()
 	}
-	s.entity.Close()
+	if s.entity != nil {
+		_ = s.entity.Close()
+	}
 }
 
 // RemoteAddr returns the remote network address.
@@ -804,7 +905,7 @@ func (s *sessionImpl) bindInFront(ctx context.Context) error {
 
 // PushToFront updates the session in the frontend
 func (s *sessionImpl) PushToFront(ctx context.Context) error {
-	if s.IsFrontend {
+	if s.GetIsFrontend() {
 		return constants.ErrFrontSessionCantPushToFront
 	}
 	return s.sendRequestToFront(ctx, constants.SessionPushRoute, true)
@@ -812,12 +913,30 @@ func (s *sessionImpl) PushToFront(ctx context.Context) error {
 
 // Clear releases all data related to current session
 func (s *sessionImpl) Clear() {
+	s.life.Lock()
+	if s.binding {
+		s.life.Unlock()
+		return
+	}
+	s.pool.sessionsByUID.CompareAndDelete(s.uid, s)
+	s.uid = ""
+	cleanup := s.releases
+	s.releases = nil
+	subs := s.Subscriptions
+	s.Subscriptions = nil
+	s.life.Unlock()
+	for _, sub := range subs {
+		if sub != nil {
+			_ = sub.Drain()
+		}
+	}
+	for _, release := range cleanup {
+		release()
+	}
 	s.Lock()
 	defer s.Unlock()
-
-	s.uid = ""
 	s.data = map[string]interface{}{}
-	s.updateEncodedData()
+	_ = s.updateEncodedData()
 }
 
 // SetHandshakeData sets the handshake data received by the client.
@@ -830,6 +949,8 @@ func (s *sessionImpl) SetHandshakeData(data *HandshakeData) {
 
 // GetHandshakeData gets the handshake data received by the client.
 func (s *sessionImpl) GetHandshakeData() *HandshakeData {
+	s.RLock()
+	defer s.RUnlock()
 	return s.handshakeData
 }
 
@@ -851,10 +972,10 @@ func (s *sessionImpl) ValidateHandshake(data *HandshakeData) error {
 func (s *sessionImpl) sendRequestToFront(ctx context.Context, route string, includeData bool) error {
 	sessionData := &protos.Session{
 		Id:  s.frontendSessionID,
-		Uid: s.uid,
+		Uid: s.UID(),
 	}
 	if includeData {
-		sessionData.Data = s.encodedData
+		sessionData.Data = s.GetDataEncoded()
 	}
 	b, err := proto.Marshal(sessionData)
 	if err != nil {
@@ -869,11 +990,15 @@ func (s *sessionImpl) sendRequestToFront(ctx context.Context, route string, incl
 }
 
 func (s *sessionImpl) HasRequestsInFlight() bool {
+	s.requestsInFlight.mu.RLock()
+	defer s.requestsInFlight.mu.RUnlock()
 	return len(s.requestsInFlight.m) != 0
 }
 
 func (s *sessionImpl) GetRequestsInFlight() ReqInFlight {
-	return s.requestsInFlight
+	s.requestsInFlight.mu.RLock()
+	defer s.requestsInFlight.mu.RUnlock()
+	return ReqInFlight{m: maps.Clone(s.requestsInFlight.m)}
 }
 
 func (s *sessionImpl) SetRequestInFlight(reqID string, reqData string, inFlight bool) {
@@ -886,4 +1011,15 @@ func (s *sessionImpl) SetRequestInFlight(reqID string, reqData string, inFlight 
 		}
 	}
 	s.requestsInFlight.mu.Unlock()
+}
+
+// OnBindingRelease 在绑定回滚和关闭时执行一次，外部清理不占用会话锁。
+func (s *sessionImpl) OnBindingRelease(fn func()) error {
+	s.life.Lock()
+	defer s.life.Unlock()
+	if s.closed || s.uid == "" {
+		return errors.New("session no longer bound")
+	}
+	s.releases = append(s.releases, fn)
+	return nil
 }
