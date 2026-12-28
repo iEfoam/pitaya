@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/topfreegames/pitaya/v2/config"
@@ -54,7 +55,7 @@ type etcdServiceDiscovery struct {
 	etcdPass               string
 	etcdPrefix             string
 	etcdDialTimeout        time.Duration
-	running                bool
+	running                atomic.Bool
 	server                 *Server
 	stopChan               chan bool
 	stopLeaseChan          chan bool
@@ -83,7 +84,6 @@ func NewEtcdServiceDiscovery(
 		client = cli[0]
 	}
 	sd := &etcdServiceDiscovery{
-		running:            false,
 		server:             server,
 		serverMapByType:    make(map[string]map[string]*Server),
 		listeners:          make([]SDListener, 0),
@@ -372,7 +372,7 @@ func (sd *etcdServiceDiscovery) InitETCDClient() error {
 
 // Init starts the service discovery client
 func (sd *etcdServiceDiscovery) Init() error {
-	sd.running = true
+	sd.running.Store(true)
 	var err error
 
 	if sd.cli == nil {
@@ -394,7 +394,7 @@ func (sd *etcdServiceDiscovery) Init() error {
 	// update servers
 	syncServersTicker := time.NewTicker(sd.syncServersInterval)
 	go func() {
-		for sd.running {
+		for sd.running.Load() {
 			select {
 			case <-syncServersTicker.C:
 				err := sd.SyncServers(false)
@@ -605,7 +605,7 @@ func (sd *etcdServiceDiscovery) BeforeShutdown() {
 
 // Shutdown executes on shutdown and will clean etcd
 func (sd *etcdServiceDiscovery) Shutdown() error {
-	sd.running = false
+	sd.running.Store(false)
 	close(sd.stopChan)
 	return nil
 }
@@ -649,7 +649,7 @@ func (sd *etcdServiceDiscovery) watchEtcdChanges() {
 	w := sd.cli.Watch(context.Background(), "servers/", clientv3.WithPrefix())
 	failedWatchAttempts := 0
 	go func(chn clientv3.WatchChan) {
-		for sd.running {
+		for sd.running.Load() {
 			select {
 			// Block here if SyncServers() is running and consume the watcher channel after it's finished, to avoid conflicts
 			case syncServersState := <-sd.syncServersRunning:

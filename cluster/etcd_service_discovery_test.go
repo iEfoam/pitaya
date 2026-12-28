@@ -277,7 +277,7 @@ func TestEtcdSDInit(t *testing.T) {
 			e := getEtcdSD(t, config, table.server, cli)
 			e.Init()
 			// should set running
-			assert.True(t, e.running)
+			assert.True(t, e.running.Load())
 			// should have a leaseid
 			assert.NotEmpty(t, e.leaseID)
 			// should register the server
@@ -303,9 +303,9 @@ func TestEtcdBeforeShutdown(t *testing.T) {
 			defer c.Terminate(t)
 			e := getEtcdSD(t, config, table.server, cli)
 			e.Init()
-			assert.True(t, e.running)
+			assert.True(t, e.running.Load())
 			e.BeforeShutdown()
-			assert.True(t, e.running)
+			assert.True(t, e.running.Load())
 			_, err := cli.Revoke(context.TODO(), e.leaseID)
 			assert.Error(t, err)
 		})
@@ -321,9 +321,9 @@ func TestEtcdShutdown(t *testing.T) {
 			defer c.Terminate(t)
 			e := getEtcdSD(t, config, table.server, cli)
 			e.Init()
-			assert.True(t, e.running)
+			assert.True(t, e.running.Load())
 			e.Shutdown()
-			assert.False(t, e.running)
+			assert.False(t, e.running.Load())
 		})
 	}
 }
@@ -338,7 +338,7 @@ func TestEtcdWatchChangesAddNewServers(t *testing.T) {
 			defer c.Terminate(t)
 			e := getEtcdSD(t, config, table.server, cli)
 			e.Init()
-			e.running = true
+			e.running.Store(true)
 			serversBefore, err := e.GetServersByType(table.server.Type)
 			assert.NoError(t, err)
 			assert.Equal(t, 1, len(serversBefore))
@@ -370,7 +370,7 @@ func TestEtcdWatchChangesDeleteServers(t *testing.T) {
 			defer c.Terminate(t)
 			e := getEtcdSD(t, config, table.server, cli)
 			e.Init()
-			e.running = true
+			e.running.Store(true)
 			serversBefore, err := e.GetServersByType(table.server.Type)
 			assert.NoError(t, err)
 			assert.Equal(t, 1, len(serversBefore))
@@ -409,7 +409,7 @@ func TestEtcdWatchChangesWithBlacklist(t *testing.T) {
 			defer c.Terminate(t)
 			e := getEtcdSD(t, config, table.server, cli)
 			e.Init()
-			e.running = true
+			e.running.Store(true)
 
 			serversBefore, err := e.GetServersByType(table.server.Type)
 			assert.NoError(t, err)
