@@ -215,7 +215,7 @@ func NewSessionPool() SessionPool {
 }
 
 func (pool *sessionPoolImpl) GetSessionCount() int64 {
-	return pool.SessionCount
+	return atomic.LoadInt64(&pool.SessionCount)
 }
 
 func (pool *sessionPoolImpl) GetSessionCloseCallbacks() []func(s Session) {
@@ -281,8 +281,8 @@ func (pool *sessionPoolImpl) OnSessionClose(f func(s Session)) {
 
 // CloseAll calls Close on all sessions
 func (pool *sessionPoolImpl) CloseAll() {
-	logger.Log.Infof("closing all sessions, %d sessions", pool.SessionCount)
-	for pool.SessionCount > 0 {
+	logger.Log.Infof("closing all sessions, %d sessions", pool.GetSessionCount())
+	for pool.GetSessionCount() > 0 {
 		pool.sessionsByID.Range(func(_, value interface{}) bool {
 			s := value.(Session)
 			if s.HasRequestsInFlight() {
@@ -298,8 +298,8 @@ func (pool *sessionPoolImpl) CloseAll() {
 				return true
 			}
 		})
-		logger.Log.Debugf("%d sessions remaining", pool.SessionCount)
-		if pool.SessionCount > 0 {
+		logger.Log.Debugf("%d sessions remaining", pool.GetSessionCount())
+		if pool.GetSessionCount() > 0 {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
